@@ -168,6 +168,9 @@ pub struct NodeConfig {
     pub enable_eip8151: bool,
     /// Enables experimental EIP-8298 `SETCODEFROM` on the canonical Ethereum execution profile.
     pub enable_eip8298: bool,
+    /// Enforces EIP-3607: reject transactions whose sender has deployed code.
+    /// Off by default so contracts can be impersonated.
+    pub enable_eip3607: bool,
     /// Enables the experimental EIP-8141 Frame transaction profile.
     pub enable_frame_transactions: bool,
     /// Default gas price for all txs
@@ -571,6 +574,7 @@ impl Default for NodeConfig {
             enable_tx_gas_limit: false,
             enable_eip8151: false,
             enable_eip8298: false,
+            enable_eip3607: false,
             enable_frame_transactions: false,
             gas_price: None,
             hardfork: None,
@@ -818,6 +822,13 @@ impl NodeConfig {
     #[must_use]
     pub const fn enable_eip8151(mut self, enabled: bool) -> Self {
         self.enable_eip8151 = enabled;
+        self
+    }
+
+    /// Enforces EIP-3607, as mainnet does. Impersonating an account turns it off again.
+    #[must_use]
+    pub const fn with_eip3607(mut self, enabled: bool) -> Self {
+        self.enable_eip3607 = enabled;
         self
     }
 
@@ -1378,7 +1389,7 @@ impl NodeConfig {
         // EIP-3607 rejects transactions from senders with deployed code.
         // If EIP-3607 is enabled it can cause issues during fuzz/invariant tests if the
         // caller is a contract. So we disable the check by default.
-        cfg.disable_eip3607 = true;
+        cfg.disable_eip3607 = !self.enable_eip3607;
         cfg.disable_block_gas_limit = self.disable_block_gas_limit;
 
         if !self.enable_tx_gas_limit {

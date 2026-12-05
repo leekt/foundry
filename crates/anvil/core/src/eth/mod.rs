@@ -688,6 +688,14 @@ pub enum EthRequest {
     #[serde(rename = "anvil_metadata", alias = "hardhat_metadata", with = "empty_params")]
     AnvilMetadata(()),
 
+    /// Submits an RLP-encoded EIP-8288 mempool wrapper; returns its transactions' hashes.
+    #[serde(rename = "anvil_sendDependencyWrapper", with = "sequence")]
+    AnvilSendDependencyWrapper(Bytes),
+
+    /// The EIP-8288 dependency proof of the block with this hash.
+    #[serde(rename = "anvil_getDependencyProof", with = "sequence")]
+    AnvilGetDependencyProof(B256),
+
     // Ganache compatible calls
     /// Snapshot the state of the blockchain at the current block.
     ///

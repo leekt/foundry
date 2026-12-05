@@ -58,6 +58,7 @@ mod error;
 pub mod eth;
 /// Evm related abstractions
 mod evm;
+pub use eth::backend::dependency::{BlockDependencyProof, DependencyBackend};
 pub use evm::PrecompileFactory;
 
 /// support for polling filters

@@ -58,6 +58,13 @@ pub mod dep {
     pub const LEANSTARK_VERIFICATION_GAS: u64 = 30000;
     /// `MAX_SIGS_PER_TX`: mempool limit on deduplicated leanSPHINCS dependencies.
     pub const MAX_SIGS_PER_TX: usize = 16;
+    /// `MAX_LEANSIG_DEPS_PER_WRAPPER`: leanSPHINCS dependencies one mempool wrapper may carry.
+    pub const MAX_LEANSIG_DEPS_PER_WRAPPER: usize = 16;
+    /// Size cap on a mode-1 wrapper's recursive proof.
+    ///
+    /// TODO(EIP-8288): no value is fixed upstream; 1 MiB is a placeholder that
+    /// fits current leanVM proofs.
+    pub const MAX_DEPENDENCY_PROOF_BYTES: usize = 1 << 20;
 }
 
 /// One EIP-8288 dependency `(scheme, data_hash, verification_key_hash)`.
@@ -1501,11 +1508,11 @@ impl Transaction for TxFrame {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A minimal single-frame transaction: a DEFAULT frame with no target.
-    fn sample() -> TxFrame {
+    pub(crate) fn sample() -> TxFrame {
         TxFrame {
             chain_id: U256::from(31337u64),
             nonce: 7,
@@ -2079,7 +2086,7 @@ mod tests {
     }
 
     /// One EIP-8288 dependency triple.
-    fn triple(scheme: u8, data_hash: B256, vk: u8) -> Vec<u8> {
+    pub(crate) fn triple(scheme: u8, data_hash: B256, vk: u8) -> Vec<u8> {
         let mut out = vec![0u8; 31];
         out.push(scheme);
         out.extend_from_slice(data_hash.as_slice());
@@ -2088,7 +2095,7 @@ mod tests {
     }
 
     /// `sample()` with a leading DEP_VERIFY frame over `triples`.
-    fn with_dependencies(triples: &[Vec<u8>]) -> TxFrame {
+    pub(crate) fn with_dependencies(triples: &[Vec<u8>]) -> TxFrame {
         let mut tx = sample();
         tx.frames.insert(
             0,

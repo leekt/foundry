@@ -2,6 +2,7 @@
 
 /// [revm] related types
 pub mod db;
+pub mod dependency;
 /// In-memory Backend
 pub mod mem;
 

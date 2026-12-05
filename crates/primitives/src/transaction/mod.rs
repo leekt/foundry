@@ -1,3 +1,4 @@
+mod dependency;
 mod envelope;
 mod frame;
 #[cfg(feature = "optimism")]
@@ -5,6 +6,10 @@ mod optimism;
 mod receipt;
 mod request;
 
+pub use dependency::{
+    DependencyWrapper, WrapperContent, WrapperError, WrapperTransaction, deduplicate_and_sort,
+    deps_hash,
+};
 pub use envelope::{FoundryTxEnvelope, FoundryTxType, FoundryTypedTx};
 pub use frame::{
     Dependency, ENTRY_POINT_ADDRESS, EXPIRY_VERIFIER_ADDRESS, EXPIRY_VERIFIER_RUNTIME_CODE,

@@ -24,12 +24,17 @@ use anvil::{NodeConfig, eth::EthApi, spawn};
 use foundry_common::provider::RetryProvider;
 use foundry_evm::hardfork::EthereumHardfork;
 use foundry_primitives::{
-    EXPIRY_VERIFIER_ADDRESS, EXPIRY_VERIFIER_RUNTIME_CODE, FoundryNetwork, FoundryReceiptEnvelope,
-    Frame, FrameEnvelope, FrameReceipt, FrameSignature, NONCE_MANAGER_ADDRESS, RECENT_ROOT_ADDRESS,
-    TxFrame, flags, frame_gas as gas, keyed_nonce_slot, mode, scheme,
+    DependencyWrapper, EXPIRY_VERIFIER_ADDRESS, EXPIRY_VERIFIER_RUNTIME_CODE, FoundryNetwork,
+    FoundryReceiptEnvelope, Frame, FrameEnvelope, FrameReceipt, FrameSignature,
+    NONCE_MANAGER_ADDRESS, RECENT_ROOT_ADDRESS, TxFrame, flags, frame_gas as gas, keyed_nonce_slot,
+    mode, scheme,
 };
 use p256::ecdsa::{
     Signature as P256Signature, SigningKey as P256SigningKey, signature::hazmat::PrehashSigner,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 /// Deploys `5f355f5500`: `SSTORE(0, calldata[0..32])`, then stop. Payable by
@@ -1946,7 +1951,10 @@ async fn lean_sphincs_payer_sponsors_a_lean_sphincs_sender_from_one_dependency_f
     assert_eq!(payer_from(&receipt.0.other), payer, "the LeanSphincs payer must pay");
     let frames = frame_receipts_from(&receipt.0.other);
     assert_eq!(frames.iter().map(|frame| frame.status).collect::<Vec<_>>(), [1, 1, 1, 1]);
-    assert_eq!(frames[0].execution_gas_used, 2 * foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS);
+    assert_eq!(
+        frames[0].execution_gas_used,
+        2 * foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS
+    );
 
     assert!(wrote_magic(&provider, writer).await, "the SENDER frame did not run");
     assert_eq!(provider.get_balance(sender).await.unwrap(), U256::ZERO, "the sender was charged");
@@ -2003,4 +2011,174 @@ async fn lean_sphincs_payer_without_balance_or_on_the_senders_triple_is_not_mine
         assert!(!wrote_magic(&provider, writer).await, "{why}: the SENDER frame ran");
         assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce, "{why}");
     }
+}
+
+/// A stand-in EIP-8288 proof system. A direct proof of a dependency is
+/// `keccak256(data_hash || key)`, a recursive proof of `deps` is
+/// `"agg" || get_deps_hash(deps)`, and aggregation only succeeds when the
+/// evidence really covers every requested dependency.
+#[derive(Debug, Default)]
+struct MockDependencyBackend {
+    aggregations: Arc<AtomicUsize>,
+}
+
+impl MockDependencyBackend {
+    fn direct_proof(dep: &foundry_primitives::Dependency) -> Bytes {
+        keccak256([dep.data_hash.as_slice(), dep.verification_key_hash.as_slice()].concat())
+            .to_vec()
+            .into()
+    }
+
+    fn recursive_proof(deps: &[foundry_primitives::Dependency]) -> Bytes {
+        [b"agg".as_slice(), foundry_primitives::deps_hash(deps).as_slice()].concat().into()
+    }
+}
+
+impl anvil::DependencyBackend for MockDependencyBackend {
+    fn verify_direct(&self, dep: &foundry_primitives::Dependency, proof: &[u8]) -> bool {
+        proof == Self::direct_proof(dep).as_ref()
+    }
+
+    fn verify_recursive(&self, deps: &[foundry_primitives::Dependency], proof: &[u8]) -> bool {
+        proof == Self::recursive_proof(deps).as_ref()
+    }
+
+    fn aggregate(
+        &self,
+        deps: &[foundry_primitives::Dependency],
+        direct: &[(foundry_primitives::Dependency, Bytes)],
+        children: &[(Vec<foundry_primitives::Dependency>, Bytes)],
+    ) -> Result<Bytes, String> {
+        self.aggregations.fetch_add(1, Ordering::SeqCst);
+        let covered = |dep| {
+            direct.iter().any(|(d, p)| d == dep && self.verify_direct(d, p))
+                || children.iter().any(|(ds, p)| ds.contains(dep) && self.verify_recursive(ds, p))
+        };
+        if !deps.iter().all(covered) {
+            return Err("evidence does not cover the block".into());
+        }
+        Ok(Self::recursive_proof(deps))
+    }
+}
+
+/// Two funded LeanSphincs accounts with distinct keys, and a writer contract.
+async fn two_lean_sphincs_accounts(
+    api: &EthApi<FoundryNetwork>,
+    handle: &anvil::NodeHandle,
+) -> (RetryProvider, TxFrame, TxFrame) {
+    let provider = http_provider(&handle.http_endpoint());
+    let deployer = handle.dev_wallets().next().unwrap().address();
+    let writer = deploy(&provider, deployer, STORAGE_WRITER_INITCODE).await;
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let funding = U256::from(10u64).pow(U256::from(18u64));
+    let mut txs = Vec::new();
+    for (byte, key) in [(0x5a, B256::repeat_byte(0x10)), (0x5b, B256::repeat_byte(0x20))] {
+        let account = Address::repeat_byte(byte);
+        install_lean_sphincs(api, account, key, funding).await;
+        txs.push(lean_sphincs_self_relay_tx(
+            account,
+            0,
+            writer,
+            key,
+            fees.max_fee_per_gas,
+            fees.max_priority_fee_per_gas,
+        ));
+    }
+    let b = txs.pop().unwrap();
+    (provider, txs.pop().unwrap(), b)
+}
+
+async fn mined_block_hash(provider: &RetryProvider, tx: &TxFrame) -> B256 {
+    let receipt = provider
+        .get_transaction_receipt(tx.trie_hash())
+        .await
+        .unwrap()
+        .expect("dependency transaction was not mined");
+    assert!(receipt.status(), "dependency transaction reverted");
+    receipt.block_hash.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dependency_backend_requires_verified_wrappers_and_proves_each_block() {
+    let backend = MockDependencyBackend::default();
+    let aggregations = backend.aggregations.clone();
+    let (api, handle) = spawn(frame_node_config().with_dependency_backend(backend)).await;
+    let (provider, a, b) = two_lean_sphincs_accounts(&api, &handle).await;
+    // Blocks are mined only by `mine_one`, so both transactions share one.
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    // A dependency transaction outside a wrapper has no evidence.
+    let err = api.send_raw_transaction(a.encoded_2718().into()).await.unwrap_err();
+    assert!(err.to_string().contains("EIP-8288 wrapper"), "{err}");
+
+    // Forged evidence is rejected in both modes, and nothing is recorded.
+    let forged = DependencyWrapper::direct(vec![a.clone()], |_| Bytes::from_static(b"forged"));
+    assert!(api.anvil_send_dependency_wrapper(forged.encode().into()).await.is_err());
+    let forged = DependencyWrapper::recursive(vec![a.clone()], Bytes::from_static(b"forged"));
+    assert!(api.anvil_send_dependency_wrapper(forged.encode().into()).await.is_err());
+    assert!(api.send_raw_transaction(a.encoded_2718().into()).await.is_err());
+
+    // Mode 0 for one transaction, mode 1 for the other; both land in one block.
+    let direct = DependencyWrapper::direct(vec![a.clone()], MockDependencyBackend::direct_proof);
+    let hashes = api.anvil_send_dependency_wrapper(direct.encode().into()).await.unwrap();
+    assert_eq!(hashes, vec![a.trie_hash()]);
+    let proof = MockDependencyBackend::recursive_proof(&b.dependencies());
+    let recursive = DependencyWrapper::recursive(vec![b.clone()], proof);
+    api.anvil_send_dependency_wrapper(recursive.encode().into()).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let block = mined_block_hash(&provider, &a).await;
+    assert_eq!(mined_block_hash(&provider, &b).await, block, "both must share one block");
+
+    let proof = api.anvil_get_dependency_proof(block).unwrap().expect("block has a proof");
+    let deps =
+        foundry_primitives::deduplicate_and_sort([a.dependencies(), b.dependencies()].concat());
+    assert_eq!(proof.deps, deps);
+    assert_eq!(proof.proof, MockDependencyBackend::recursive_proof(&deps));
+    assert_eq!(proof.proof_hash, keccak256(&proof.proof));
+    assert_eq!(proof.deps_hash, foundry_primitives::deps_hash(&deps));
+    assert_eq!(aggregations.load(Ordering::SeqCst), 1);
+
+    // An empty block carries the empty proof.
+    api.mine_one().await.unwrap();
+    let empty = provider.get_block_number().await.unwrap();
+    let empty = provider.get_block(empty.into()).await.unwrap().unwrap().header.hash;
+    let proof = api.anvil_get_dependency_proof(empty).unwrap().unwrap();
+    assert!(proof.deps.is_empty() && proof.proof.is_empty());
+    assert_eq!(proof.proof_hash, keccak256([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn block_proof_covers_only_included_transactions() {
+    let (api, handle) =
+        spawn(frame_node_config().with_dependency_backend(MockDependencyBackend::default())).await;
+    let (provider, a, mut b) = two_lean_sphincs_accounts(&api, &handle).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    // b waits on a nonce gap, so it is wrapped with a but left out of the block.
+    b.nonce += 1;
+
+    let deps =
+        foundry_primitives::deduplicate_and_sort([a.dependencies(), b.dependencies()].concat());
+    let proof = MockDependencyBackend::recursive_proof(&deps);
+    let wrapper = DependencyWrapper::recursive(vec![a.clone(), b.clone()], proof);
+    api.anvil_send_dependency_wrapper(wrapper.encode().into()).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let block = mined_block_hash(&provider, &a).await;
+    assert!(provider.get_transaction_receipt(b.trie_hash()).await.unwrap().is_none());
+    // The child proof covers a and b; the block proof is narrowed to a.
+    let proof = api.anvil_get_dependency_proof(block).unwrap().unwrap();
+    assert_eq!(proof.deps, a.dependencies());
+    assert_eq!(proof.proof, MockDependencyBackend::recursive_proof(&a.dependencies()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_dependency_backend_dependencies_stay_trusted() {
+    let (api, handle) = spawn(frame_node_config()).await;
+    let (provider, a, _) = two_lean_sphincs_accounts(&api, &handle).await;
+    let wrapper = DependencyWrapper::direct(vec![a.clone()], MockDependencyBackend::direct_proof);
+    assert!(api.anvil_send_dependency_wrapper(wrapper.encode().into()).await.is_err());
+    submit_and_mine(&api, &provider, &a).await;
+    let block = mined_block_hash(&provider, &a).await;
+    assert_eq!(api.anvil_get_dependency_proof(block).unwrap(), None);
 }

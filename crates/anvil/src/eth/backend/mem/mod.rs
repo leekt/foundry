@@ -1,8 +1,8 @@
 //! In-memory blockchain backend.
 use self::{in_memory_db::StateRootDb, state::trie_storage};
-use crate::eth::backend::frame_tx::execute_frame_tx;
 #[cfg(feature = "monad")]
 use crate::eth::backend::replay::execute_historical_replay_with;
+use crate::eth::backend::{dependency::DependencyStore, frame_tx::execute_frame_tx};
 
 use crate::{
     ForkChoice, NodeConfig, PrecompileFactory,
@@ -1082,6 +1082,8 @@ pub struct Backend<N: Network> {
     disable_pool_balance_checks: bool,
     /// Whether the experimental EIP-8141 execution profile is active.
     frame_transactions_enabled: bool,
+    /// EIP-8288 evidence and block proofs.
+    dependencies: Arc<DependencyStore>,
     /// Keeps startup fork-cache rollback armed until startup initialization completes.
     ///
     /// This must remain the final field so all other backend-held database references are released
@@ -1118,6 +1120,7 @@ impl<N: Network> Clone for Backend<N> {
             mining: self.mining.clone(),
             disable_pool_balance_checks: self.disable_pool_balance_checks,
             frame_transactions_enabled: self.frame_transactions_enabled,
+            dependencies: self.dependencies.clone(),
             startup_fork_cache_user: self.startup_fork_cache_user.clone(),
         }
     }
@@ -1574,6 +1577,11 @@ impl<N: Network> Backend<N> {
     }
 
     /// Returns an error when the active execution profile cannot execute scalar frame gas.
+    /// EIP-8288 evidence and block proofs.
+    pub fn dependencies(&self) -> &DependencyStore {
+        &self.dependencies
+    }
+
     pub fn ensure_frame_transactions_supported(&self) -> Result<(), BlockchainError> {
         if !self.frame_transactions_enabled {
             return Err(BlockchainError::InvalidTransactionRequest(
@@ -4234,6 +4242,7 @@ impl<N: Network> Backend<N> {
             precompile_factory,
             disable_pool_balance_checks,
             frame_transactions_enabled,
+            dependencies,
             hardfork,
         ) = {
             let cfg = node_config.read().await;
@@ -4242,6 +4251,7 @@ impl<N: Network> Backend<N> {
                 cfg.precompile_factory.clone(),
                 cfg.disable_pool_balance_checks,
                 cfg.enable_frame_transactions,
+                Arc::new(DependencyStore::new(cfg.dependency_backend.clone())),
                 cfg.get_hardfork(),
             )
         };
@@ -4284,6 +4294,7 @@ impl<N: Network> Backend<N> {
             mining: Arc::new(tokio::sync::Mutex::new(())),
             disable_pool_balance_checks,
             frame_transactions_enabled,
+            dependencies,
             startup_fork_cache_user,
         };
 
@@ -5768,6 +5779,19 @@ where
                 let invalid = pool_result.invalid;
                 let not_yet_valid = pool_result.not_yet_valid;
 
+                // EIP-8288: the block's dependency proof must aggregate and
+                // verify, or the block is not committed.
+                let dependency_proof = self
+                    .dependencies
+                    .prove_block(included.iter().filter_map(|pool_tx| {
+                        pool_tx
+                            .pending_transaction
+                            .transaction
+                            .as_frame()
+                            .map(|tx| (pool_tx.hash(), tx))
+                    }))
+                    .map_err(BlockchainError::Message)?;
+
                 let CacheDB { cache, db: _ } = candidate_db.0;
                 let parent_state = self
                     .prune_state_history_config
@@ -5788,6 +5812,9 @@ where
 
                 // Update the new blockhash in the db itself.
                 let block_hash = block_info.block.header.hash_slow();
+                if let Some(proof) = dependency_proof {
+                    self.dependencies.insert_block(block_hash, proof);
+                }
                 db.insert_block_hash(U256::from(block_info.block.header.number()), block_hash);
                 self.time.commit_next_timestamp(pending_timestamp);
                 if let Some(pending) = next_prevrandao {

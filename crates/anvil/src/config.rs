@@ -3,6 +3,7 @@ use crate::{
     eth::{
         backend::{
             db::{Db, SerializableState},
+            dependency::DependencyBackend,
             fork::{
                 ClientFork, ClientForkConfig, ForkEndpointIdentity, ensure_fork_network_supported,
             },
@@ -275,6 +276,8 @@ pub struct NodeConfig {
     pub memory_limit: Option<u64>,
     /// Factory used by `anvil` to extend the EVM's precompiles.
     pub precompile_factory: Option<Arc<dyn PrecompileFactory>>,
+    /// EIP-8288 proof system. Without one, dependencies are trusted.
+    pub dependency_backend: Option<Arc<dyn DependencyBackend>>,
     /// Networks to enable features for.
     pub networks: NetworkConfigs,
     /// The account used to sponsor Tempo fee-payer requests.
@@ -622,6 +625,7 @@ impl Default for NodeConfig {
             slots_in_an_epoch: DEFAULT_SLOTS_IN_AN_EPOCH,
             memory_limit: None,
             precompile_factory: None,
+            dependency_backend: None,
             networks: Default::default(),
             tempo_fee_payer: None,
             silent: false,
@@ -1252,6 +1256,14 @@ impl NodeConfig {
     #[must_use]
     pub fn with_precompile_factory(mut self, factory: impl PrecompileFactory + 'static) -> Self {
         self.precompile_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Enforces EIP-8288: dependency transactions need a verified wrapper and
+    /// every block carries an aggregated dependency proof built by `backend`.
+    #[must_use]
+    pub fn with_dependency_backend(mut self, backend: impl DependencyBackend + 'static) -> Self {
+        self.dependency_backend = Some(Arc::new(backend));
         self
     }
 

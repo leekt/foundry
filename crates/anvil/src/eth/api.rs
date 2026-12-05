@@ -11,6 +11,7 @@ use crate::{
         backend::{
             self,
             db::SerializableState,
+            dependency::BlockDependencyProof,
             mem::{MIN_CREATE_GAS, MIN_TRANSACTION_GAS},
             notifications::ChainNotifications,
             validate::TransactionValidator,
@@ -36,7 +37,7 @@ use crate::{
     mem::transaction_build,
 };
 use alloy_consensus::{
-    Blob, BlockHeader, Transaction, TrieAccount, TxEip4844Variant, TxReceipt,
+    Blob, BlockHeader, Sealed, Transaction, TrieAccount, TxEip4844Variant, TxReceipt,
     transaction::{Recovered, SignerRecoverable},
 };
 use alloy_dyn_abi::TypedData;
@@ -100,8 +101,8 @@ use foundry_common::{
 };
 use foundry_evm::decode::RevertDecoder;
 use foundry_primitives::{
-    FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest, FoundryTxEnvelope,
-    FoundryTxReceipt, FoundryTxType, FoundryTypedTx,
+    DependencyWrapper, FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest,
+    FoundryTxEnvelope, FoundryTxReceipt, FoundryTxType, FoundryTypedTx,
 };
 use futures::{
     StreamExt, TryFutureExt,
@@ -2020,6 +2021,12 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthSendRawTransaction(tx) => {
                 self.send_raw_transaction(tx).await.to_rpc_result()
             }
+            EthRequest::AnvilSendDependencyWrapper(raw) => {
+                self.anvil_send_dependency_wrapper(raw).await.to_rpc_result()
+            }
+            EthRequest::AnvilGetDependencyProof(hash) => {
+                self.anvil_get_dependency_proof(hash).to_rpc_result()
+            }
             EthRequest::EthSendRawTransactionSync(tx, timeout_ms) => {
                 self.send_raw_transaction_sync(tx, timeout_ms).await.to_rpc_result()
             }
@@ -2992,6 +2999,30 @@ impl EthApi<FoundryNetwork> {
     /// Sends a signed transaction with an ignored transaction condition.
     ///
     /// Handler for ETH RPC call: `eth_sendRawTransactionConditional`
+    /// Verifies an EIP-8288 mempool wrapper, records its evidence, and submits
+    /// its full transactions. Returns the hashes of all its transactions.
+    ///
+    /// Handler for RPC call: `anvil_sendDependencyWrapper`
+    pub async fn anvil_send_dependency_wrapper(&self, raw: Bytes) -> Result<Vec<TxHash>> {
+        node_info!("anvil_sendDependencyWrapper");
+        let invalid = BlockchainError::InvalidTransactionRequest;
+        let wrapper = DependencyWrapper::decode(&raw).map_err(|err| invalid(err.to_string()))?;
+        let full = self.backend.dependencies().accept(&wrapper).map_err(invalid)?;
+        for tx in full {
+            let encoded = FoundryTxEnvelope::Frame(Sealed::new(tx)).encoded_2718();
+            self.send_raw_transaction(encoded.into()).await?;
+        }
+        Ok(wrapper.transactions.iter().map(|entry| entry.hash()).collect())
+    }
+
+    /// The EIP-8288 dependency proof of block `hash`; `None` without a backend.
+    ///
+    /// Handler for RPC call: `anvil_getDependencyProof`
+    pub fn anvil_get_dependency_proof(&self, hash: B256) -> Result<Option<BlockDependencyProof>> {
+        node_info!("anvil_getDependencyProof");
+        Ok(self.backend.dependencies().block(hash))
+    }
+
     pub async fn send_raw_transaction_conditional(
         &self,
         tx: Bytes,
@@ -4926,9 +4957,9 @@ impl EthApi<FoundryNetwork> {
             // EIP-8141 envelopes are self-authenticating, so reject a malformed
             // one here rather than letting it reach the pool. Every submission
             // path funnels through this function, so one check covers them all.
-            FoundryTxEnvelope::Frame(tx) => {
+            FoundryTxEnvelope::Frame(sealed) => {
                 self.backend.ensure_frame_transactions_supported()?;
-                let tx = tx.inner();
+                let tx = sealed.inner();
                 tx.validate()
                     .and_then(|()| tx.validate_signatures())
                     .map_err(|err| BlockchainError::InvalidTransactionRequest(err.to_string()))?;
@@ -4939,6 +4970,13 @@ impl EthApi<FoundryNetwork> {
                     return Err(BlockchainError::InvalidTransactionRequest(format!(
                         "{deps} dependencies exceed MAX_SIGS_PER_TX"
                     )));
+                }
+                if !self.backend.dependencies().admits(sealed.hash(), tx) {
+                    return Err(BlockchainError::InvalidTransactionRequest(
+                        "dependency transaction needs a verified EIP-8288 wrapper; send it with \
+                         anvil_sendDependencyWrapper"
+                            .to_owned(),
+                    ));
                 }
                 Ok(())
             }

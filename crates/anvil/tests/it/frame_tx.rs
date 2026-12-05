@@ -62,6 +62,13 @@ const MULTISIG_ACCOUNT_RUNTIME: Bytes = bytes!(
     "608060405260043610610036575f3560e01c806325b90494146100415780632f54bf6e1461006257806342cde4e8146100a5575f5ffd5b3661003d57005b5f5ffd5b34801561004c575f5ffd5b5061006061005b366004610224565b6100c8565b005b34801561006d575f5ffd5b5061009061007c366004610295565b5f6020819052908152604090205460ff1681565b60405190151581526020015b60405180910390f35b3480156100b0575f5ffd5b506100ba60015481565b60405190815260200161009c565b5f80805b838110156101c5575f8585838181106100e7576100e76102c2565b9050602002013590505f6100fc82600190b490565b905060018114158015610110575060028114155b801561011d575060038114155b156101295750506101bd565b600282b4156101395750506101bd565b5f8083b46001600160a01b03165f8181526020819052604090205490915060ff16610166575050506101bd565b8481116101b25760405162461bcd60e51b81526020600482015260156024820152741bdddb995c881cda59dcc81b9bdd081cdbdc9d1959605a1b60448201526064015b60405180910390fd5b600190950194935050505b6001016100cc565b5060015482101561020c5760405162461bcd60e51b81526020600482015260116024820152701d1a1c995cda1bdb19081b9bdd081b595d607a1b60448201526064016101a9565b61021e6006600ab0b3805f5faa805f5faa5b50505050565b5f5f60208385031215610235575f5ffd5b823567ffffffffffffffff81111561024b575f5ffd5b8301601f8101851361025b575f5ffd5b803567ffffffffffffffff811115610271575f5ffd5b8560208260051b8401011115610285575f5ffd5b6020919091019590945092505050565b5f602082840312156102a5575f5ffd5b81356001600160a01b03811681146102bb575f5ffd5b9392505050565b634e487b7160e01b5f52603260045260245ffd"
 );
 
+/// The metadata-free runtime emitted for `contracts/src/accounts/LeanSphincsAccount.sol`.
+/// The account keeps its leanSPHINCS key at [`lean_sphincs_pubkey_slot`]. Regenerate with:
+/// `jq -r .deployedBytecode.object contracts/out/LeanSphincsAccount.sol/LeanSphincsAccount.json`.
+const LEAN_SPHINCS_ACCOUNT_RUNTIME: Bytes = bytes!(
+    "608060405260043610610036575f3560e01c806319730b4414610041578063ac2a5dfd14610062578063ea71500014610088575f5ffd5b3661003d57005b5f5ffd5b34801561004c575f5ffd5b5061006061005b3660046102ec565b6100a7565b005b34801561006d575f5ffd5b50610076610177565b60405190815260200160405180910390f35b348015610093575f5ffd5b506100606100a236600461030c565b6101ab565b5f6100b0610177565b90508015806100c757506100c383610252565b8210155b806100dc575060106100d98484610285565b14155b8061010557505f610102846100f2856060610337565b6100fd90602061034e565b61029c565b14155b8061011957508061011684846102a7565b14155b1561013757604051635950b49360e11b815260040160405180910390fd5b5f6101486101436102c2565b6102cb565b9050806101685760405163353dfba360e21b815260040160405180910390fd5b61017181805f5faa5b50505050565b5f806101a460017f238d3539e0fc7ebd7aae1beadccfaf9966b0fa5130c9c494d984ef895dcd0e14610361565b5492915050565b3330146101cb576040516314e1dbf760e11b815260040160405180910390fd5b806101e957604051630cc7509160e01b815260040160405180910390fd5b5f61021560017f238d3539e0fc7ebd7aae1beadccfaf9966b0fa5130c9c494d984ef895dcd0e14610361565b8281556040518381529091507fed94c776de7250efc50ee0f5a06bf37c1794239ec0b1931abdff27a88a3b91e59060200160405180910390a15050565b5f600461025e836102d6565b1461026a57505f919050565b6060610275836102e1565b61027f9190610374565b92915050565b5f610295836100fd846060610337565b9392505050565b5f8282b19392505050565b5f610295836102b7846060610337565b6100fd90604061034e565b5f600ab0905090565b5f600682b392915050565b5f600282b392915050565b5f600482b392915050565b5f5f604083850312156102fd575f5ffd5b50508035926020909101359150565b5f6020828403121561031c575f5ffd5b5035919050565b634e487b7160e01b5f52601160045260245ffd5b808202811582820484141761027f5761027f610323565b8082018082111561027f5761027f610323565b8181038181111561027f5761027f610323565b5f8261038e57634e487b7160e01b5f52601260045260245ffd5b50049056"
+);
+
 fn frame_node_config() -> NodeConfig {
     NodeConfig::test().with_frame_transactions(true)
 }
@@ -1665,4 +1672,335 @@ async fn frame_opcodes_observe_transaction_gas_price_blob_hash_and_type() {
         U256::from_be_bytes(blob_hash.0)
     );
     assert_eq!(provider.get_storage_at(probe, U256::from(2)).await.unwrap(), U256::from(0x06));
+}
+
+/// `keccak256("frametx.leansphincs.pubkey") - 1`, the LeanSphincsAccount key slot.
+fn lean_sphincs_pubkey_slot() -> U256 {
+    U256::from_be_bytes(keccak256("frametx.leansphincs.pubkey").0) - U256::from(1u64)
+}
+
+/// Installs a LeanSphincsAccount at `account` holding `key` and `balance`.
+async fn install_lean_sphincs(
+    api: &EthApi<FoundryNetwork>,
+    account: Address,
+    key: B256,
+    balance: U256,
+) {
+    api.anvil_set_code(account, LEAN_SPHINCS_ACCOUNT_RUNTIME.clone()).await.unwrap();
+    api.anvil_set_storage_at(account, lean_sphincs_pubkey_slot(), key).await.unwrap();
+    api.anvil_set_balance(account, balance).await.unwrap();
+}
+
+/// `(LEANSPHINCS_SCHEME, data_hash, key)` as 96 bytes.
+fn leansphincs_triple(data_hash: B256, key: B256) -> Vec<u8> {
+    let mut triple = vec![0u8; 31];
+    triple.push(foundry_primitives::dep::LEANSPHINCS_SCHEME);
+    triple.extend_from_slice(data_hash.as_slice());
+    triple.extend_from_slice(key.as_slice());
+    triple
+}
+
+/// An EIP-8288 dependency frame over `triples`, with the exact protocol fields.
+fn dep_verify_frame(triples: &[Vec<u8>]) -> Frame {
+    Frame {
+        mode: mode::DEP_VERIFY,
+        flags: 0,
+        target: None,
+        gas_limit: triples.len() as u64 * foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS,
+        state_gas_limit: 0,
+        value: U256::ZERO,
+        data: triples.concat().into(),
+    }
+}
+
+/// ABI calldata for `LeanSphincsAccount.validate(frameIndex, tripleIndex)`.
+fn lean_sphincs_validate_calldata(frame_index: u64, triple_index: u64) -> Bytes {
+    let mut data = vec![0x19, 0x73, 0x0b, 0x44];
+    data.extend_from_slice(&U256::from(frame_index).to_be_bytes::<32>());
+    data.extend_from_slice(&U256::from(triple_index).to_be_bytes::<32>());
+    data.into()
+}
+
+/// A VERIFY frame calling `validate(frame_index, triple_index)` on `target`.
+fn lean_sphincs_verify_frame(
+    target: Option<Address>,
+    flags: u8,
+    frame_index: u64,
+    triple_index: u64,
+) -> Frame {
+    Frame {
+        mode: mode::VERIFY,
+        flags,
+        target,
+        gas_limit: 100_000,
+        state_gas_limit: 0,
+        value: U256::ZERO,
+        data: lean_sphincs_validate_calldata(frame_index, triple_index),
+    }
+}
+
+/// `[DEP_VERIFY(key), VERIFY validate(0, 0) BOTH, SENDER writer]` from `account`,
+/// with no signature entries at all: authorization is the dependency alone.
+fn lean_sphincs_self_relay_tx(
+    account: Address,
+    nonce: u64,
+    writer: Address,
+    key: B256,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+) -> TxFrame {
+    let mut tx =
+        frame_tx(account, nonce, &[(writer, 0)], max_fee_per_gas, max_priority_fee_per_gas);
+    tx.signatures.clear();
+    tx.frames[0] = lean_sphincs_verify_frame(None, flags::APPROVE_EXECUTION_PAYMENT, 0, 0);
+    tx.frames.insert(0, dep_verify_frame(&[leansphincs_triple(B256::ZERO, key)]));
+    tx.max_fee = U256::from(max_fee_per_gas) * U256::from(tx.max_gas());
+    tx
+}
+
+/// The nested per-frame receipts of a mined frame transaction.
+fn frame_receipts_from(
+    other: &alloy_serde::OtherFields,
+) -> Vec<FrameReceipt<alloy_rpc_types::Log>> {
+    other
+        .get_deserialized::<Vec<FrameReceipt<alloy_rpc_types::Log>>>("frameReceipts")
+        .transpose()
+        .unwrap()
+        .expect("frame receipt has nested receipts")
+}
+
+/// The payer recorded in a mined frame transaction's receipt.
+fn payer_from(other: &alloy_serde::OtherFields) -> Address {
+    other
+        .get_deserialized::<Address>("payer")
+        .transpose()
+        .unwrap()
+        .expect("frame receipt has payer")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lean_sphincs_account_self_relays_on_a_dependency_alone() {
+    let (api, handle) = spawn(frame_node_config()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let deployer = handle.dev_wallets().next().unwrap().address();
+    let writer = deploy(&provider, deployer, STORAGE_WRITER_INITCODE).await;
+
+    let account = Address::repeat_byte(0x5f);
+    let key = B256::repeat_byte(0x10);
+    let funding = U256::from(10u64).pow(U256::from(18u64));
+    install_lean_sphincs(&api, account, key, funding).await;
+
+    let nonce = provider.get_transaction_count(account).await.unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let tx = lean_sphincs_self_relay_tx(
+        account,
+        nonce,
+        writer,
+        key,
+        fees.max_fee_per_gas,
+        fees.max_priority_fee_per_gas,
+    );
+    assert!(tx.signatures.is_empty(), "no signature entry: the dependency is the authorization");
+
+    // The zero data hash stands for this transaction's signature hash, so the
+    // proven statement is "key signed this transaction".
+    assert_eq!(
+        tx.dependencies(),
+        vec![foundry_primitives::Dependency {
+            scheme: foundry_primitives::dep::LEANSPHINCS_SCHEME,
+            data_hash: tx.signature_hash(),
+            verification_key_hash: key,
+        }]
+    );
+    assert_eq!(
+        tx.dependency_proof_gas(),
+        Some(foundry_primitives::dep::LEANSTARK_VERIFICATION_GAS)
+    );
+
+    let hash = submit_and_mine(&api, &provider, &tx).await;
+    let receipt = provider
+        .get_transaction_receipt(hash)
+        .await
+        .unwrap()
+        .expect("LeanSphincs frame transaction was not mined");
+    assert!(receipt.status(), "LeanSphincs frame transaction reverted");
+    assert_eq!(payer_from(&receipt.0.other), account, "the account must pay for itself");
+
+    let frames = frame_receipts_from(&receipt.0.other);
+    assert_eq!(frames.iter().map(|frame| frame.status).collect::<Vec<_>>(), [1, 1, 1]);
+    // EIP-8288's fixed dependency-frame receipt: all of limits.execution, no state gas.
+    assert_eq!(frames[0].execution_gas_used, foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS);
+    assert_eq!(frames[0].state_gas_used, 0);
+    assert!(frames[0].logs.is_empty());
+
+    assert!(wrote_magic(&provider, writer).await, "authorized SENDER frame did not execute");
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce + 1);
+    assert!(provider.get_balance(account).await.unwrap() < funding, "the payer was not charged");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lean_sphincs_account_refuses_another_key_and_another_message() {
+    let (api, handle) = spawn(frame_node_config()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let deployer = handle.dev_wallets().next().unwrap().address();
+    let writer = deploy(&provider, deployer, STORAGE_WRITER_INITCODE).await;
+
+    let account = Address::repeat_byte(0x5f);
+    let key = B256::repeat_byte(0x10);
+    install_lean_sphincs(&api, account, key, U256::from(10u64).pow(U256::from(18u64))).await;
+    let nonce = provider.get_transaction_count(account).await.unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+
+    for (data_hash, declared_key, why) in [
+        (B256::ZERO, B256::repeat_byte(0xbb), "another key"),
+        (B256::repeat_byte(0xcc), key, "a signature over another message"),
+    ] {
+        let mut tx = lean_sphincs_self_relay_tx(
+            account,
+            nonce,
+            writer,
+            key,
+            fees.max_fee_per_gas,
+            fees.max_priority_fee_per_gas,
+        );
+        tx.frames[0] = dep_verify_frame(&[leansphincs_triple(data_hash, declared_key)]);
+        tx.validate().unwrap();
+        let raw = tx.encoded_2718();
+        // Admission or mining refuses it; either way it must never be included.
+        if let Ok(pending) = provider.send_raw_transaction(&raw).await {
+            let hash = *pending.tx_hash();
+            api.mine_one().await.unwrap();
+            assert!(
+                provider.get_transaction_receipt(hash).await.unwrap().is_none(),
+                "{why} was mined"
+            );
+        }
+        assert!(!wrote_magic(&provider, writer).await, "{why}: the SENDER frame ran");
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce, "{why}");
+    }
+}
+
+/// `[DEP_VERIFY(sender, payer), VERIFY sender EXECUTION, VERIFY payer PAYMENT, SENDER writer]`:
+/// two LeanSphincs accounts authorized by one shared dependency frame.
+fn lean_sphincs_sponsored_tx(
+    sender: Address,
+    payer: Address,
+    nonce: u64,
+    writer: Address,
+    sender_key: B256,
+    payer_key: B256,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+) -> TxFrame {
+    let mut tx = frame_tx(sender, nonce, &[(writer, 0)], max_fee_per_gas, max_priority_fee_per_gas);
+    tx.signatures.clear();
+    tx.frames[0] = lean_sphincs_verify_frame(None, flags::APPROVE_EXECUTION, 0, 0);
+    tx.frames.insert(1, lean_sphincs_verify_frame(Some(payer), flags::APPROVE_PAYMENT, 0, 1));
+    tx.frames.insert(
+        0,
+        dep_verify_frame(&[
+            leansphincs_triple(B256::ZERO, sender_key),
+            leansphincs_triple(B256::ZERO, payer_key),
+        ]),
+    );
+    tx.max_fee = U256::from(max_fee_per_gas) * U256::from(tx.max_gas());
+    tx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lean_sphincs_payer_sponsors_a_lean_sphincs_sender_from_one_dependency_frame() {
+    let (api, handle) = spawn(frame_node_config()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let deployer = handle.dev_wallets().next().unwrap().address();
+    let writer = deploy(&provider, deployer, STORAGE_WRITER_INITCODE).await;
+
+    let sender = Address::repeat_byte(0x5e);
+    let payer = Address::repeat_byte(0xfa);
+    let sender_key = B256::repeat_byte(0x11);
+    let payer_key = B256::repeat_byte(0x22);
+    let funding = U256::from(10u64).pow(U256::from(18u64));
+    install_lean_sphincs(&api, sender, sender_key, U256::ZERO).await;
+    install_lean_sphincs(&api, payer, payer_key, funding).await;
+
+    let nonce = provider.get_transaction_count(sender).await.unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let tx = lean_sphincs_sponsored_tx(
+        sender,
+        payer,
+        nonce,
+        writer,
+        sender_key,
+        payer_key,
+        fees.max_fee_per_gas,
+        fees.max_priority_fee_per_gas,
+    );
+    assert_eq!(tx.dependencies().len(), 2);
+
+    let hash = submit_and_mine(&api, &provider, &tx).await;
+    let receipt = provider
+        .get_transaction_receipt(hash)
+        .await
+        .unwrap()
+        .expect("sponsored LeanSphincs frame transaction was not mined");
+    assert!(receipt.status(), "sponsored LeanSphincs frame transaction reverted");
+    assert_eq!(payer_from(&receipt.0.other), payer, "the LeanSphincs payer must pay");
+    let frames = frame_receipts_from(&receipt.0.other);
+    assert_eq!(frames.iter().map(|frame| frame.status).collect::<Vec<_>>(), [1, 1, 1, 1]);
+    assert_eq!(frames[0].execution_gas_used, 2 * foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS);
+
+    assert!(wrote_magic(&provider, writer).await, "the SENDER frame did not run");
+    assert_eq!(provider.get_balance(sender).await.unwrap(), U256::ZERO, "the sender was charged");
+    assert!(provider.get_balance(payer).await.unwrap() < funding, "the payer paid nothing");
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lean_sphincs_payer_without_balance_or_on_the_senders_triple_is_not_mined() {
+    let (api, handle) = spawn(frame_node_config()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let deployer = handle.dev_wallets().next().unwrap().address();
+    let writer = deploy(&provider, deployer, STORAGE_WRITER_INITCODE).await;
+
+    let sender = Address::repeat_byte(0x5e);
+    let payer = Address::repeat_byte(0xfa);
+    let sender_key = B256::repeat_byte(0x11);
+    let payer_key = B256::repeat_byte(0x22);
+    install_lean_sphincs(&api, sender, sender_key, U256::ZERO).await;
+    let nonce = provider.get_transaction_count(sender).await.unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+
+    let base = lean_sphincs_sponsored_tx(
+        sender,
+        payer,
+        nonce,
+        writer,
+        sender_key,
+        payer_key,
+        fees.max_fee_per_gas,
+        fees.max_priority_fee_per_gas,
+    );
+    let mut borrowed = base.clone();
+    borrowed.frames[2].data = lean_sphincs_validate_calldata(0, 0);
+
+    for (payer_balance, tx, why) in [
+        (U256::ZERO, base, "a payer that cannot cover max_cost"),
+        (
+            U256::from(10u64).pow(U256::from(18u64)),
+            borrowed,
+            "a payer routed to the sender's triple",
+        ),
+    ] {
+        install_lean_sphincs(&api, payer, payer_key, payer_balance).await;
+        tx.validate().unwrap();
+        if let Ok(pending) = provider.send_raw_transaction(&tx.encoded_2718()).await {
+            let hash = *pending.tx_hash();
+            api.mine_one().await.unwrap();
+            assert!(
+                provider.get_transaction_receipt(hash).await.unwrap().is_none(),
+                "{why} was mined"
+            );
+        }
+        assert!(!wrote_magic(&provider, writer).await, "{why}: the SENDER frame ran");
+        assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce, "{why}");
+    }
 }

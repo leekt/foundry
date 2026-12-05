@@ -179,7 +179,7 @@ interface Vm {
     /// A single frame of an EIP-8141 frame transaction, as reported by `FRAMEPARAM`
     /// and `FRAMEDATALOAD`/`FRAMEDATACOPY`.
     struct FrameTxFrame {
-        /// Frame mode: 0 DEFAULT, 1 VERIFY, 2 SENDER, 3 POST_TX.
+        /// Frame mode: 0 DEFAULT, 1 VERIFY, 2 SENDER, 3 ASSERT, 4 DEP_VERIFY.
         uint8 mode;
         /// Frame flags. The low two bits are the approval scope.
         uint8 flags;
@@ -217,23 +217,13 @@ interface Vm {
         bytes signature;
     }
 
-    /// A verified EIP-8272 recent-root reference.
-    struct FrameTxRecentRootReference {
-        /// Root source identifier.
-        bytes32 sourceId;
-        /// Consensus slot containing the root.
-        uint64 slot;
-        /// Opaque root committed by the source.
-        bytes32 root;
-    }
-
     /// One net balance change. Entries must be ordered by ascending account.
     struct FrameTxBalanceDiff {
         /// Changed account.
         address account;
         /// Balance at transaction start.
         uint256 balanceBefore;
-        /// Balance as of the POST_TX frame.
+        /// Balance as of the ASSERT frame.
         uint256 balanceAfter;
     }
 
@@ -245,29 +235,28 @@ interface Vm {
         uint256 key;
         /// Value at transaction start.
         uint256 valueBefore;
-        /// Value as of the POST_TX frame.
+        /// Value as of the ASSERT frame.
         uint256 valueAfter;
     }
 
-    /// One newly deployed contract. Entries must be ordered by ascending account.
-    struct FrameTxDeployedContract {
-        /// Deployed contract account.
-        address account;
-        /// Current non-empty, non-delegation code hash.
-        bytes32 codeHash;
-    }
-
-    /// Account-level nonce and code-hash changes, ordered by ascending account.
-    struct FrameTxAccountDiff {
+    /// One net code-hash change. Entries must be ordered by ascending account.
+    struct FrameTxCodeDiff {
         /// Changed account.
         address account;
-        /// Whether the nonce differs from transaction pre-state. Nonce values are
-        /// deliberately not exposed.
-        bool nonceChanged;
         /// Code hash at transaction start.
         bytes32 codeHashBefore;
-        /// Code hash as of the POST_TX frame.
+        /// Code hash as of the ASSERT frame.
         bytes32 codeHashAfter;
+    }
+
+    /// One net nonce change. Entries must be ordered by ascending account.
+    struct FrameTxNonceDiff {
+        /// Changed account.
+        address account;
+        /// Nonce at transaction start.
+        uint64 nonceBefore;
+        /// Nonce as of the ASSERT frame.
+        uint64 nonceAfter;
     }
 
     /// One event in transaction emission order.
@@ -280,18 +269,18 @@ interface Vm {
         bytes data;
     }
 
-    /// A precomputed EIP-7906 transaction trace for POST_TX introspection.
-    /// Balance, account, and deployment entries must be ordered by account;
+    /// A precomputed EIP-7906 transaction trace for ASSERT introspection.
+    /// Balance, code, and nonce entries must be ordered by account;
     /// storage entries by `(account, key)`; events remain in emission order.
     struct FrameTxTrace {
         /// Net balance changes.
         FrameTxBalanceDiff[] balanceDiffs;
         /// Net storage changes.
         FrameTxStorageDiff[] storageDiffs;
-        /// Contracts deployed by the transaction.
-        FrameTxDeployedContract[] deployedContracts;
-        /// Account-level nonce and code-hash changes.
-        FrameTxAccountDiff[] accountDiffs;
+        /// Net code-hash changes.
+        FrameTxCodeDiff[] codeDiffs;
+        /// Net nonce changes.
+        FrameTxNonceDiff[] nonceDiffs;
         /// Events in global transaction log order.
         FrameTxEvent[] events;
         /// Total gas pre-charge deducted from the payer.
@@ -311,14 +300,12 @@ interface Vm {
         uint64 stateGasLeft;
         /// The canonical signature hash, reported by `TXPARAM(0x08)`.
         bytes32 sigHash;
-        /// Maximum cost the payer may be charged, reported by `TXPARAM(0x06)`.
-        uint256 maxCost;
         /// Maximum priority fee per gas, reported by `TXPARAM(0x03)`.
         uint256 maxPriorityFeePerGas;
-        /// Maximum fee per gas, reported by `TXPARAM(0x04)`.
-        uint256 maxFeePerGas;
-        /// Maximum fee per blob gas, reported by `TXPARAM(0x05)`.
-        uint256 maxFeePerBlobGas;
+        /// Total fee budget in wei, reported by `TXPARAM(0x04)`.
+        uint256 maxFee;
+        /// Effective gas price, reported by `GASPRICE`.
+        uint256 gasPrice;
         /// Number of blob versioned hashes, reported by `TXPARAM(0x07)`.
         uint64 blobCount;
         /// Index of the frame currently executing, reported by `TXPARAM(0x0A)`.
@@ -327,8 +314,6 @@ interface Vm {
         FrameTxFrame[] frames;
         /// Every signature entry, in order.
         FrameTxSignature[] signatures;
-        /// Verified recent-root references in transaction order.
-        FrameTxRecentRootReference[] recentRootReferences;
         /// Transaction-local state diff and event trace as of the current frame.
         FrameTxTrace trace;
         /// Scopes `APPROVE` may grant, mirroring `frame.flags & 0x3`. A frame that

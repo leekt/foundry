@@ -1,5 +1,6 @@
-//! EIP-8151 integration tests against ethereum/EIPs commit
-//! bf7a4067f263bf7ce01c1511de48473e281d885d.
+//! EIP-8151 integration tests against the current EIP-8151 text: rejected and failed
+//! recoveries return empty output, and a successful recovery costs 6100 gas cold and
+//! 3200 gas warm (EIP-8038 access costs plus a code-query fee).
 
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
 use alloy_network::{ReceiptResponse, TransactionBuilder};
@@ -117,7 +118,7 @@ fn reverting_probe_runtime() -> Bytes {
     let mut code = Vec::new();
     push2(&mut code, 128);
     code.extend_from_slice(&[0x5f, 0x5f, 0x37]);
-    append_ecrecover_probe(&mut code, 5_600, 0x0100);
+    append_ecrecover_probe(&mut code, 6_100, 0x0100);
     code.extend_from_slice(&[0x5f, 0x5f, 0xfd]); // REVERT
     code.into()
 }
@@ -135,7 +136,7 @@ fn probe_after_reverted_subcall_runtime() -> Bytes {
     push2(&mut code, 50_000);
     code.extend_from_slice(&[0xfa, 0x50]); // STATICCALL, POP
 
-    append_ecrecover_probe(&mut code, 3_100, 0x0100);
+    append_ecrecover_probe(&mut code, 3_200, 0x0100);
     push2(&mut code, 96);
     push2(&mut code, 0x0100);
     code.push(0xf3);
@@ -188,9 +189,11 @@ fn assert_allowed(result: ProbeResult, recovered: Address) {
     assert_eq!(result.output, address_word(recovered));
 }
 
+/// A rejected or failed recovery succeeds with empty output: `RETURNDATASIZE` is zero and
+/// the probe's zeroed output buffer is left untouched.
 fn assert_rejected(result: ProbeResult) {
     assert!(result.success);
-    assert_eq!(result.return_size, 32);
+    assert_eq!(result.return_size, 0);
     assert_eq!(result.output, ZERO_WORD);
 }
 
@@ -219,7 +222,7 @@ async fn activation_is_default_off_prague_gated_and_ethereum_only() {
     }
 
     let (api, handle) = spawn(enabled_config()).await;
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
     api.anvil_set_code(recovered, Bytes::from_static(&[0x00])).await.unwrap();
     assert_rejected(call_probe(&handle.http_provider(), input, None).await[0]);
 
@@ -233,7 +236,7 @@ async fn raw_code_permission_is_exact_does_not_follow_delegation_and_is_not_cach
     let (recovered, _, _, input) = ecrecover_input(&signer);
     let (api, handle) = spawn(enabled_config()).await;
     let provider = handle.http_provider();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
 
     assert_allowed(call_probe(&provider, input.clone(), None).await[0], recovered);
 
@@ -265,13 +268,13 @@ async fn exact_gas_warmth_repetition_and_failed_recovery_match_eip8151() {
     let (api, handle) = spawn(enabled_config()).await;
     let provider = handle.http_provider();
 
-    install_probe(&api, &[5_599, 3_100, 5_600]).await;
+    install_probe(&api, &[6_099, 3_200, 6_100]).await;
     let reverted_warmth = call_probe(&provider, input.clone(), None).await;
     assert!(!reverted_warmth[0].success);
     assert!(!reverted_warmth[1].success);
     assert_allowed(reverted_warmth[2], recovered);
 
-    install_probe(&api, &[5_600, 3_100]).await;
+    install_probe(&api, &[6_100, 3_200]).await;
     let repeated = call_probe(&provider, input.clone(), None).await;
     assert_allowed(repeated[0], recovered);
     assert_allowed(repeated[1], recovered);
@@ -281,7 +284,7 @@ async fn exact_gas_warmth_repetition_and_failed_recovery_match_eip8151() {
     assert!(!call_probe(&provider, input.clone(), None).await[0].success);
 
     api.anvil_set_code(recovered, Bytes::from_static(&[0x00])).await.unwrap();
-    install_probe(&api, &[5_600, 3_100]).await;
+    install_probe(&api, &[6_100, 3_200]).await;
     let repeated_rejection = call_probe(&provider, input.clone(), None).await;
     assert_rejected(repeated_rejection[0]);
     assert_rejected(repeated_rejection[1]);
@@ -290,9 +293,9 @@ async fn exact_gas_warmth_repetition_and_failed_recovery_match_eip8151() {
 
     let warm_access_list =
         AccessList::from(vec![AccessListItem { address: recovered, storage_keys: Vec::new() }]);
-    install_probe(&api, &[3_099]).await;
+    install_probe(&api, &[3_199]).await;
     assert!(!call_probe(&provider, input.clone(), Some(warm_access_list.clone())).await[0].success);
-    install_probe(&api, &[3_100]).await;
+    install_probe(&api, &[3_200]).await;
     assert_allowed(call_probe(&provider, input, Some(warm_access_list)).await[0], recovered);
 
     install_probe(&api, &[3_000]).await;
@@ -306,7 +309,7 @@ async fn create_access_list_includes_nested_recovery_but_not_delegation_target()
     let (recovered, _, _, input) = ecrecover_input(&signer);
     let (api, handle) = spawn(enabled_config()).await;
     let provider = handle.http_provider();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
     api.anvil_set_code(DELEGATION_TARGET, Bytes::from_static(&[0x60, 0x00])).await.unwrap();
     api.anvil_set_code(recovered, delegation(0, DELEGATION_TARGET)).await.unwrap();
 
@@ -327,7 +330,7 @@ async fn create_access_list_includes_nested_recovery_but_not_delegation_target()
     assert!(recovered_item.storage_keys.is_empty());
     assert!(!nested.access_list.0.iter().any(|item| item.address == DELEGATION_TARGET));
 
-    install_probe(&api, &[3_100]).await;
+    install_probe(&api, &[3_200]).await;
     assert!(!call_probe(&provider, input.clone(), None).await[0].success);
     assert_allowed(call_probe(&provider, input, Some(nested.access_list)).await[0], recovered);
 }
@@ -338,7 +341,7 @@ async fn state_override_reset_and_fork_preserve_restrictions() {
     let (recovered, _, _, input) = ecrecover_input(&signer);
     let (api, handle) = spawn(enabled_config()).await;
     let provider = handle.http_provider();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
 
     let request = TransactionRequest::default()
         .with_to(PROBE)
@@ -358,7 +361,7 @@ async fn state_override_reset_and_fork_preserve_restrictions() {
     api.anvil_set_code(recovered, Bytes::from_static(&[0x00])).await.unwrap();
     assert_rejected(call_probe(&provider, input.clone(), None).await[0]);
     api.anvil_reset(None).await.unwrap();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
     assert_allowed(call_probe(&provider, input.clone(), None).await[0], recovered);
 
     let (source_api, source_handle) =
@@ -367,7 +370,7 @@ async fn state_override_reset_and_fork_preserve_restrictions() {
     source_api.mine_one().await.unwrap();
     let (fork_api, fork_handle) =
         spawn(enabled_config().with_eth_rpc_url(Some(source_handle.http_endpoint()))).await;
-    install_probe(&fork_api, &[5_600]).await;
+    install_probe(&fork_api, &[6_100]).await;
     assert_rejected(call_probe(&fork_handle.http_provider(), input, None).await[0]);
 }
 
@@ -377,7 +380,7 @@ async fn call_transaction_estimate_and_trace_replay_agree() {
     let (recovered, _, _, input) = ecrecover_input(&signer);
     let (api, handle) = spawn(enabled_config()).await;
     let provider = handle.http_provider();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
     api.anvil_set_code(recovered, Bytes::from_static(&[0x00])).await.unwrap();
 
     let from = handle.dev_accounts().next().unwrap();
@@ -422,7 +425,7 @@ impl PrecompileFactory for EcrecoverOverride {
                 PrecompileId::custom("eip8151_test_override"),
                 |input: PrecompileInput<'_>| {
                     Ok(PrecompileOutput::new(
-                        5_600,
+                        6_100,
                         Bytes::copy_from_slice(&address_word(OVERRIDE_ADDRESS)),
                         input.reservoir,
                     ))
@@ -438,7 +441,7 @@ async fn deliberate_precompile_and_signature_overrides_preserve_layering() {
     let (recovered, _, _, input) = ecrecover_input(&signer);
     let (api, handle) = spawn(enabled_config().with_precompile_factory(EcrecoverOverride)).await;
     let provider = handle.http_provider();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
     assert_allowed(call_probe(&provider, input.clone(), None).await[0], OVERRIDE_ADDRESS);
     let request = WithOtherFields::new(
         TransactionRequest::default()
@@ -457,7 +460,7 @@ async fn deliberate_precompile_and_signature_overrides_preserve_layering() {
     let (recovered, _, _, real_input) = ecrecover_input(&nonmatching_signer);
     let (api, handle) = spawn(enabled_config()).await;
     let provider = handle.http_provider();
-    install_probe(&api, &[5_600]).await;
+    install_probe(&api, &[6_100]).await;
     api.anvil_set_code(recovered, Bytes::from_static(&[0x00])).await.unwrap();
 
     api.anvil_impersonate_signature(matching_signature.as_bytes().into(), OVERRIDE_ADDRESS)

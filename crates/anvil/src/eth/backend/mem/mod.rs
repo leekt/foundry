@@ -234,6 +234,7 @@ struct OpCallDepositInfo;
 /// Removes experimental EIPs that are supported only by the canonical Ethereum profile.
 const fn without_ethereum_experimental_eips<S>(mut cfg: CfgEnv<S>) -> CfgEnv<S> {
     cfg.enable_eip8151 = false;
+    cfg.enable_eip8298 = false;
     cfg
 }
 
@@ -753,7 +754,7 @@ impl<CTX: ContextTr> Inspector<CTX> for Eip8151AccessListInspector {
         let mode = self.mode();
         if mode == Eip8151InferenceMode::Disabled
             || inputs.bytecode_address != EC_RECOVER
-            || inputs.gas_limit < 5_600
+            || inputs.gas_limit < 6_100
             || !context.cfg().is_eip8151_enabled()
             || !context.cfg().spec().into().is_enabled_in(SpecId::PRAGUE)
         {
@@ -781,8 +782,9 @@ impl<CTX: ContextTr> Inspector<CTX> for Eip8151AccessListInspector {
         let Some(recovered) = self.pending_recovery.take() else { return };
         if outcome.was_precompile_called
             && outcome.result.result.is_ok()
-            && outcome.result.output.len() == 32
-            && matches!(outcome.result.gas.total_gas_spent(), 3_100 | 5_600)
+            // A paid code check (3200 warm / 6100 cold) read the account, whether the
+            // check accepted it (32-byte output) or rejected it (empty output).
+            && matches!(outcome.result.gas.total_gas_spent(), 3_200 | 6_100)
         {
             self.recovered_addresses.insert(recovered);
         }
@@ -4891,9 +4893,10 @@ impl<N: Network> Backend<N> {
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
         staged_cfg.disable_eip3607 = true;
         staged_cfg.disable_block_gas_limit = staged_config.disable_block_gas_limit;
-        staged_cfg.enable_eip8151 = staged_config.enable_eip8151
-            && staged_config.networks.execution_network().is_ethereum()
+        let ethereum_profile = staged_config.networks.execution_network().is_ethereum()
             && !staged_config.networks.is_celo();
+        staged_cfg.enable_eip8151 = staged_config.enable_eip8151 && ethereum_profile;
+        staged_cfg.enable_eip8298 = staged_config.enable_eip8298 && ethereum_profile;
         if !staged_config.enable_tx_gas_limit {
             staged_cfg.tx_gas_limit_cap = Some(u64::MAX);
         }
@@ -9242,7 +9245,19 @@ where
         }
 
         // EIP-1559 fee validation (London hard fork and later).
-        if evm_env.cfg_env.spec >= SpecId::LONDON {
+        if let Some(frame) = tx.as_ref().as_frame() {
+            // EIP-8141: one wei budget covers the worst-case base and blob fee;
+            // the tip is capped by it rather than checked against a fee cap.
+            let blob_base_fee = evm_env
+                .block_env
+                .blob_excess_gas_and_price
+                .as_ref()
+                .map_or(0, |blob| blob.blob_gasprice);
+            if frame.fee_budget(evm_env.block_env.basefee, blob_base_fee).is_none() {
+                debug!(target: "backend", "[{:?}] max fee below the required base and blob fee", tx.hash());
+                return Err(InvalidTransactionError::FeeCapTooLow);
+            }
+        } else if evm_env.cfg_env.spec >= SpecId::LONDON {
             if tx.max_fee_per_gas() < evm_env.block_env.basefee.into() && !is_deposit_tx {
                 debug!(target: "backend", "max fee per gas={}, too low, block basefee={}", tx.max_fee_per_gas(), evm_env.block_env.basefee);
                 return Err(InvalidTransactionError::FeeCapTooLow);

@@ -572,18 +572,18 @@ idna_adapter = "=1.1.0"
 # of revm-state and revm-primitives in the graph, and their types stop unifying.
 #
 # All twelve crates resolve to the published revision pinned by the toolkit.
-revm = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-bytecode = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-context = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-context-interface = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-database = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-database-interface = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-handler = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-inspector = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-interpreter = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-precompile = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-primitives = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
-revm-state = { git = "https://github.com/leekt/revm", rev = "cf4c47a0997295279a71a34ccc343b15c1d87e67" }
+revm = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-bytecode = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-context = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-context-interface = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-database = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-database-interface = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-handler = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-inspector = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-interpreter = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-precompile = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-primitives = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
+revm-state = { git = "https://github.com/leekt/revm", rev = "78397beb08909a0e0be69a84ebc8a9f45d362d86" }
 solar-compiler = { git = "https://github.com/paradigmxyz/solar", rev = "a38f69e4f2e2267c549555a980aef6b0b1f249eb" }
 solar-cli = { git = "https://github.com/paradigmxyz/solar", rev = "a38f69e4f2e2267c549555a980aef6b0b1f249eb" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", rev = "a38f69e4f2e2267c549555a980aef6b0b1f249eb" }

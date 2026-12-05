@@ -4931,7 +4931,16 @@ impl EthApi<FoundryNetwork> {
                 let tx = tx.inner();
                 tx.validate()
                     .and_then(|()| tx.validate_signatures())
-                    .map_err(|err| BlockchainError::InvalidTransactionRequest(err.to_string()))
+                    .map_err(|err| BlockchainError::InvalidTransactionRequest(err.to_string()))?;
+                // EIP-8288 mempool limit on the deduplicated dependency list.
+                // Only leanSPHINCS is valid, so every dependency is a signature.
+                let deps = tx.dependencies().len();
+                if deps > foundry_primitives::dep::MAX_SIGS_PER_TX {
+                    return Err(BlockchainError::InvalidTransactionRequest(format!(
+                        "{deps} dependencies exceed MAX_SIGS_PER_TX"
+                    )));
+                }
+                Ok(())
             }
         }
     }

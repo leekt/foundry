@@ -17,14 +17,13 @@ interface Vm {
     struct FsMetadata { bool isDir; bool isSymlink; uint256 length; bool readOnly; uint256 modified; uint256 accessed; uint256 created; }
     struct FrameTxFrame { uint8 mode; uint8 flags; address target; uint64 gasLimit; uint64 stateGasLimit; uint256 value; bytes data; uint8 status; uint64 executionGasUsed; uint64 stateGasUsed; }
     struct FrameTxSignature { uint8 scheme; address signer; bytes32 msgHash; bytes signature; }
-    struct FrameTxRecentRootReference { bytes32 sourceId; uint64 slot; bytes32 root; }
     struct FrameTxBalanceDiff { address account; uint256 balanceBefore; uint256 balanceAfter; }
     struct FrameTxStorageDiff { address account; uint256 key; uint256 valueBefore; uint256 valueAfter; }
-    struct FrameTxDeployedContract { address account; bytes32 codeHash; }
-    struct FrameTxAccountDiff { address account; bool nonceChanged; bytes32 codeHashBefore; bytes32 codeHashAfter; }
+    struct FrameTxCodeDiff { address account; bytes32 codeHashBefore; bytes32 codeHashAfter; }
+    struct FrameTxNonceDiff { address account; uint64 nonceBefore; uint64 nonceAfter; }
     struct FrameTxEvent { address emitter; bytes32[] topics; bytes data; }
-    struct FrameTxTrace { FrameTxBalanceDiff[] balanceDiffs; FrameTxStorageDiff[] storageDiffs; FrameTxDeployedContract[] deployedContracts; FrameTxAccountDiff[] accountDiffs; FrameTxEvent[] events; uint256 gasPreCharge; address gasPayer; }
-    struct FrameTx { address sender; uint64 nonce; uint64 stateGasLeft; bytes32 sigHash; uint256 maxCost; uint256 maxPriorityFeePerGas; uint256 maxFeePerGas; uint256 maxFeePerBlobGas; uint64 blobCount; uint64 frameIndex; FrameTxFrame[] frames; FrameTxSignature[] signatures; FrameTxRecentRootReference[] recentRootReferences; FrameTxTrace trace; uint64 approvableScopes; }
+    struct FrameTxTrace { FrameTxBalanceDiff[] balanceDiffs; FrameTxStorageDiff[] storageDiffs; FrameTxCodeDiff[] codeDiffs; FrameTxNonceDiff[] nonceDiffs; FrameTxEvent[] events; uint256 gasPreCharge; address gasPayer; }
+    struct FrameTx { address sender; uint64 nonce; uint64 stateGasLeft; bytes32 sigHash; uint256 maxPriorityFeePerGas; uint256 maxFee; uint256 gasPrice; uint64 blobCount; uint64 frameIndex; FrameTxFrame[] frames; FrameTxSignature[] signatures; FrameTxTrace trace; uint64 approvableScopes; }
     struct Wallet { address addr; uint256 publicKeyX; uint256 publicKeyY; uint256 privateKey; }
     struct FfiResult { int32 exitCode; bytes stdout; bytes stderr; }
     struct ChainInfo { uint256 forkId; uint256 chainId; }

@@ -7,13 +7,14 @@ use revm::{
         call_eth_precompile,
         secp256k1::{ec_recover_run, is_ecrecover_code_eligible},
     },
-    primitives::hardfork::SpecId,
+    primitives::{
+        eip8038::{COLD_ACCOUNT_ACCESS, WARM_ACCESS},
+        hardfork::SpecId,
+    },
 };
 use std::borrow::Cow;
 
 const ECRECOVER_BASE_GAS: u64 = 3_000;
-const WARM_ACCOUNT_ACCESS_GAS: u64 = 100;
-const COLD_ACCOUNT_ACCESS_GAS: u64 = 2_600;
 
 static EIP8151_ECRECOVER_ID: PrecompileId =
     PrecompileId::Custom(Cow::Borrowed("eip8151_ecrecover"));
@@ -46,17 +47,16 @@ fn eip8151_ecrecover_call(mut input: PrecompileInput<'_>) -> PrecompileResult {
     if !output.is_success() {
         return Ok(output);
     }
-    if output.bytes.is_empty() {
-        output.bytes = Bytes::from([0u8; 32]);
-        return Ok(output);
-    }
+    // A failed recovery keeps its empty output and the base gas.
     if output.bytes.len() != 32 {
         return Ok(output);
     }
 
+    // EIP-8038 account access (cold or warm) plus one WARM_ACCESS code-query fee, paid
+    // before the recovered account is warmed or read.
     let recovered = Address::from_slice(&output.bytes[12..]);
-    let warm_gas_used = ECRECOVER_BASE_GAS + WARM_ACCOUNT_ACCESS_GAS;
-    let cold_gas_used = ECRECOVER_BASE_GAS + COLD_ACCOUNT_ACCESS_GAS;
+    let warm_gas_used = ECRECOVER_BASE_GAS + WARM_ACCESS + WARM_ACCESS;
+    let cold_gas_used = ECRECOVER_BASE_GAS + COLD_ACCOUNT_ACCESS + WARM_ACCESS;
     if gas_limit < warm_gas_used {
         return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
@@ -77,7 +77,7 @@ fn eip8151_ecrecover_call(mut input: PrecompileInput<'_>) -> PrecompileResult {
     let raw_code =
         account.data.load_code().map_err(|err| PrecompileError::Fatal(format!("{err:?}")))?;
     if !is_ecrecover_code_eligible(raw_code.original_byte_slice()) {
-        output.bytes = Bytes::from([0u8; 32]);
+        output.bytes = Bytes::new();
     }
     output.gas_used = if account.is_cold { cold_gas_used } else { warm_gas_used };
     Ok(output)

@@ -18,8 +18,8 @@ use alloy_consensus::Transaction as _;
 use alloy_evm::{Evm, eth::EthEvm};
 use alloy_primitives::{Address, B256, Log, TxKind, U256};
 use foundry_primitives::{
-    ENTRY_POINT_ADDRESS, Frame, FrameReceipt, NONCE_MANAGER_ADDRESS, TxFrame, flags, frame_gas,
-    keyed_nonce_slot, mode,
+    ENTRY_POINT_ADDRESS, Frame, FrameFeeBudget, FrameFeeSettlement, FrameReceipt,
+    NONCE_MANAGER_ADDRESS, TxFrame, flags, frame_gas, keyed_nonce_slot, mode,
 };
 #[cfg(test)]
 use foundry_primitives::{EXPIRY_VERIFIER_ADDRESS, EXPIRY_VERIFIER_RUNTIME_CODE};
@@ -77,9 +77,9 @@ pub enum FrameExecutionError {
     /// The declared gas figures do not fit in 64 bits.
     #[error("frame transaction gas overflow")]
     GasOverflow,
-    /// The maximum cost does not fit in 256 bits.
-    #[error("max cost exceeds 256 bits")]
-    MaxCostOverflow,
+    /// `max_fee` does not cover `max_gas * base_fee + blob_fee`.
+    #[error("max fee below the required base and blob fee")]
+    MaxFeeBelowRequired,
     /// The concrete EVM journal cannot begin an outer frame transaction.
     #[error("frame transaction lifecycle is unavailable")]
     LifecycleUnavailable,
@@ -94,9 +94,6 @@ pub enum FrameExecutionError {
         /// Index of the offending frame.
         index: usize,
     },
-    /// Final settlement exceeded the amount collected from the payer.
-    #[error("charged fee exceeds precharged maximum")]
-    ChargedExceedsMaxCost,
     /// A settlement credit would overflow an account balance.
     #[error("balance overflow while settling account {address}")]
     BalanceOverflow {
@@ -157,9 +154,9 @@ pub(crate) struct FrameTxOutcome<H> {
 /// frame's caller separately, and reject a contract sender under EIP-3607.
 pub trait SuspendFeeRules {
     /// Sets the frame-execution switches, returning their previous values.
-    fn suspend_fee_rules(&mut self, suspended: bool) -> (bool, bool, bool);
+    fn suspend_fee_rules(&mut self, suspended: bool) -> (bool, bool, bool, bool);
     /// Restores the switches to previously saved values.
-    fn restore_fee_rules(&mut self, saved: (bool, bool, bool));
+    fn restore_fee_rules(&mut self, saved: (bool, bool, bool, bool));
     /// Reports whether incompatible Amsterdam state-gas accounting is active.
     fn is_frame_state_gas_enabled(&self) -> bool;
     /// Begins the persistent outer frame-transaction journal lifecycle.
@@ -336,18 +333,31 @@ impl<I: 'static> FrameTransactionInspector for FrameInspector<'_, I> {
 }
 
 impl<DB: alloy_evm::Database, I, P> SuspendFeeRules for EthEvm<DB, I, P> {
-    fn suspend_fee_rules(&mut self, suspended: bool) -> (bool, bool, bool) {
+    fn suspend_fee_rules(&mut self, suspended: bool) -> (bool, bool, bool, bool) {
         let cfg = &mut self.ctx_mut().cfg;
-        let saved = (cfg.disable_base_fee, cfg.disable_fee_charge, cfg.disable_eip3607);
+        let saved = (
+            cfg.disable_base_fee,
+            cfg.disable_fee_charge,
+            cfg.disable_eip3607,
+            cfg.disable_priority_fee_check,
+        );
         cfg.disable_base_fee = suspended;
+        // The tip is capped by `max_fee`, so GASPRICE can sit below
+        // `base_fee + max_priority_fee_per_gas`.
+        cfg.disable_priority_fee_check = suspended;
         cfg.disable_fee_charge = suspended;
         cfg.disable_eip3607 = suspended;
         saved
     }
 
-    fn restore_fee_rules(&mut self, saved: (bool, bool, bool)) {
+    fn restore_fee_rules(&mut self, saved: (bool, bool, bool, bool)) {
         let cfg = &mut self.ctx_mut().cfg;
-        (cfg.disable_base_fee, cfg.disable_fee_charge, cfg.disable_eip3607) = saved;
+        (
+            cfg.disable_base_fee,
+            cfg.disable_fee_charge,
+            cfg.disable_eip3607,
+            cfg.disable_priority_fee_check,
+        ) = saved;
     }
 
     fn is_frame_state_gas_enabled(&self) -> bool {
@@ -468,7 +478,7 @@ impl<DB: alloy_evm::Database, I, P> SuspendFeeRules for EthEvm<DB, I, P> {
                     .set_frame_transaction_storage(
                         NONCE_MANAGER_ADDRESS,
                         slot,
-                        U256::from(nonce_seq + 1),
+                        consumed_nonce_seq(nonce_seq),
                     )
                     .map_err(|err| err.to_string())?
                 {
@@ -543,7 +553,7 @@ fn build_context(
     statuses: &[u8],
     receipts: &[FrameReceipt],
     state_gas_left: u64,
-    max_cost: U256,
+    gas_price: U256,
 ) -> FrameTxContext {
     let frames = tx
         .frames
@@ -587,10 +597,9 @@ fn build_context(
         sender: tx.sender,
         nonce: tx.nonce,
         sig_hash: tx.signature_hash(),
-        max_cost,
         max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-        max_fee_per_gas: tx.max_fee_per_gas,
-        max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
+        max_fee: tx.max_fee,
+        gas_price,
         blob_count: tx.blob_versioned_hashes.len() as u64,
         state_gas_left,
         frame_index: frame_index as u64,
@@ -605,14 +614,15 @@ fn build_context(
     }
 }
 
-/// `max_cost`: the most the payer may be charged for the transaction.
-fn max_cost(tx: &TxFrame, blob_base_fee: U256) -> Option<U256> {
-    let blob_fee = blob_base_fee.checked_mul(U256::from(tx.blob_gas()))?;
-    tx.max_fee_per_gas.checked_mul(U256::from(tx.max_gas()))?.checked_add(blob_fee)
-}
-
 /// Builds the environment for a single frame's top-level call.
-fn frame_env(tx: &TxFrame, frame: &Frame, caller: Address, caller_nonce: u64) -> TxEnv {
+fn frame_env(
+    tx: &TxFrame,
+    frame: &Frame,
+    caller: Address,
+    caller_nonce: u64,
+    budget: &FrameFeeBudget,
+    blob_base_fee: u128,
+) -> TxEnv {
     let tx_env = TxEnv {
         // Use the closest ordinary envelope so GASPRICE and BLOBHASH see the
         // original transaction fields. TXPARAM reads the frame context instead.
@@ -624,12 +634,14 @@ fn frame_env(tx: &TxFrame, frame: &Frame, caller: Address, caller_nonce: u64) ->
         data: frame.data.clone(),
         value: frame.value,
         gas_limit: frame.gas_limit,
-        // Fee charging is suspended while frames run, but transaction-info
-        // opcodes must still observe the effective EIP-1559 price.
-        gas_price: tx.max_fee_per_gas(),
+        // Fee charging is suspended while frames run, but GASPRICE must report
+        // EIP-8141's `base_fee + max_priority_fee // max_gas`. As a type-2 cap
+        // it never exceeds `base_fee + max_priority_fee_per_gas`, so revm's
+        // effective price is exactly this value.
+        gas_price: saturating_u128(budget.gas_price),
         gas_priority_fee: tx.max_priority_fee_per_gas(),
         blob_hashes: tx.blob_versioned_hashes.clone(),
-        max_fee_per_blob_gas: tx.max_fee_per_blob_gas().unwrap_or_default(),
+        max_fee_per_blob_gas: blob_base_fee,
         nonce: caller_nonce,
         chain_id: tx.chain_id(),
         ..Default::default()
@@ -672,7 +684,17 @@ where
 
 /// Whether a key set runs on `NONCE_MANAGER` rather than the account nonce.
 pub(crate) fn uses_keyed_nonces(nonce_keys: &[U256]) -> bool {
-    !(nonce_keys.is_empty() || nonce_keys == [U256::ZERO])
+    !nonce_keys.is_empty()
+}
+
+/// The EIP-8250 value a consumed key stores: `nonce_seq + 1`, or
+/// `MAX_NONCE_SEQ` for a single-use consumption, which exhausts the key.
+pub(crate) fn consumed_nonce_seq(nonce_seq: u64) -> U256 {
+    U256::from(nonce_seq.saturating_add(u64::from(nonce_seq != u64::MAX)))
+}
+
+fn saturating_u128(value: U256) -> u128 {
+    u128::try_from(value).unwrap_or(u128::MAX)
 }
 
 /// Validates nonce state before any frame executes.
@@ -684,23 +706,23 @@ where
         .frame_transaction_account_info(tx.sender)
         .map_err(|message| FrameExecutionError::Evm { index: 0, message })?
         .nonce;
-    for key in tx.wire_nonce_keys() {
-        if key.is_zero() {
-            if tx.nonce != sender_nonce {
-                return Err(FrameExecutionError::NonceMismatch {
-                    tx: tx.nonce,
-                    state: sender_nonce,
-                });
-            }
-            continue;
+    if !tx.uses_keyed_nonces() {
+        if tx.nonce != sender_nonce {
+            return Err(FrameExecutionError::NonceMismatch { tx: tx.nonce, state: sender_nonce });
         }
+        return Ok(());
+    }
+    // A single-use key set requires every key unused; otherwise every key must
+    // sit at `nonce_seq`.
+    let expected = if tx.is_single_use() { U256::ZERO } else { U256::from(tx.nonce) };
+    for &key in &tx.nonce_keys {
         let state = evm
             .frame_transaction_storage(
                 NONCE_MANAGER_ADDRESS,
                 keyed_nonce_slot(tx.sender, key).into(),
             )
             .map_err(|message| FrameExecutionError::Evm { index: 0, message })?;
-        if state != U256::from(tx.nonce) {
+        if state != expected {
             return Err(FrameExecutionError::KeyedNonceMismatch { key, tx: tx.nonce, state });
         }
     }
@@ -723,8 +745,11 @@ where
 
     let (standard_gas, floor_gas, max_gas) =
         tx.gas_limits().ok_or(FrameExecutionError::GasOverflow)?;
-    let blob_base_fee = U256::from(evm.block().blob_gasprice().unwrap_or_default());
-    let max_cost = max_cost(tx, blob_base_fee).ok_or(FrameExecutionError::MaxCostOverflow)?;
+    let blob_base_fee = evm.block().blob_gasprice().unwrap_or_default();
+    let budget = tx
+        .fee_budget(evm.block().basefee(), blob_base_fee)
+        .ok_or(FrameExecutionError::MaxFeeBelowRequired)?;
+    let max_cost = budget.max_cost;
     evm.inspector_mut().begin_frame_transaction_trace(tx.sender, max_gas);
 
     let legacy_nonce = evm
@@ -761,6 +786,22 @@ where
 
         for index in start..=batch_end {
             let frame = &tx.frames[index];
+            // EIP-8288: a dependency frame executes nothing. Its triples are
+            // treated as proven (no proof verification here), and its receipt
+            // is fixed: success with the whole execution limit used.
+            if frame.is_dep_verify() {
+                statuses[index] = STATUS_SUCCESS;
+                frame_gas_total = frame_gas_total
+                    .checked_add(frame.gas_limit)
+                    .ok_or(FrameExecutionError::GasOverflow)?;
+                frame_receipts.push(FrameReceipt {
+                    status: STATUS_SUCCESS,
+                    execution_gas_used: frame.gas_limit,
+                    state_gas_used: 0,
+                    logs: Vec::new(),
+                });
+                continue;
+            }
             // A SENDER frame speaks as the sender, so it may only run once some
             // frame has approved execution on the sender's behalf.
             let caller = if frame.mode == mode::SENDER {
@@ -821,7 +862,7 @@ where
                     (frame.flags & flags::APPROVE_EXECUTION_PAYMENT) as u64,
                     max_cost,
                     approval,
-                    tx.wire_nonce_keys(),
+                    tx.nonce_keys.clone(),
                     tx.nonce,
                     state_gas_left,
                 );
@@ -832,11 +873,18 @@ where
                         &statuses,
                         &frame_receipts,
                         state_gas_left,
-                        max_cost,
+                        budget.gas_price,
                     );
                     context.legacy_nonce = legacy_nonce;
                     let _frame_context = install_frame_tx_context(context);
-                    evm.transact_raw(frame_env(tx, frame, caller, caller_nonce))
+                    evm.transact_raw(frame_env(
+                        tx,
+                        frame,
+                        caller,
+                        caller_nonce,
+                        &budget,
+                        blob_base_fee,
+                    ))
                 };
 
                 let observed = evm
@@ -1027,7 +1075,7 @@ where
         gas_used_before_refund.saturating_sub(frame_state_total).max(floor_gas);
     let block_gas_used = block_execution_gas.saturating_add(frame_state_total).min(max_gas);
 
-    settle_fee(evm, tx, payer, gas_used, max_cost, blob_base_fee)?;
+    settle_fee(evm, payer, budget.settle(gas_used))?;
     let (state, journal_logs) = evm.finish_frame_transaction();
     evm.inspector_mut().finish_frame_transaction_trace(gas_used);
     // Synthesized EIP-7708 transfer logs live only in the frame receipts; the
@@ -1221,7 +1269,7 @@ where
                 payer,
                 tx.sender,
                 max_cost,
-                &tx.wire_nonce_keys(),
+                &tx.nonce_keys,
                 tx.nonce,
                 gas_available,
             )
@@ -1238,53 +1286,31 @@ where
     Ok(Some(surcharge))
 }
 
-/// Refunds the payer the difference between the collected `max_cost` and the
-/// fee actually charged, and pays the tip to the coinbase.
+/// Refunds the payer and pays the tip to the coinbase (EIP-8141 settlement).
+/// The base fee, `base_fee_paid`, is burned: it was collected in `max_cost` and
+/// is credited to nobody.
 fn settle_fee<E>(
     evm: &mut E,
-    tx: &TxFrame,
     payer: Address,
-    gas_used: u64,
-    max_cost: U256,
-    blob_base_fee: U256,
+    settlement: FrameFeeSettlement,
 ) -> Result<(), FrameExecutionError>
 where
     E: Evm<Tx = TxEnv> + SuspendFeeRules,
 {
-    let base_fee = U256::from(evm.block().basefee());
-    let tip = tx.max_priority_fee_per_gas.min(tx.max_fee_per_gas.saturating_sub(base_fee));
-    let effective_gas_price =
-        base_fee.checked_add(tip).ok_or(FrameExecutionError::MaxCostOverflow)?;
-    let blob_fee = blob_base_fee
-        .checked_mul(U256::from(tx.blob_gas()))
-        .ok_or(FrameExecutionError::MaxCostOverflow)?;
-    let charged = effective_gas_price
-        .checked_mul(U256::from(gas_used))
-        .and_then(|fee| fee.checked_add(blob_fee))
-        .ok_or(FrameExecutionError::MaxCostOverflow)?;
-    let refund = max_cost.checked_sub(charged).ok_or(FrameExecutionError::ChargedExceedsMaxCost)?;
     let coinbase = evm.block().beneficiary();
-
-    if !refund.is_zero() {
+    for (address, amount) in
+        [(payer, settlement.payer_refund), (coinbase, settlement.priority_fee_paid)]
+    {
+        if amount.is_zero() {
+            continue;
+        }
         let credited = evm
-            .credit_frame_transaction_account(payer, refund)
+            .credit_frame_transaction_account(address, amount)
             .map_err(|message| FrameExecutionError::Evm { index: 0, message })?;
         if !credited {
-            return Err(FrameExecutionError::BalanceOverflow { address: payer });
+            return Err(FrameExecutionError::BalanceOverflow { address });
         }
     }
-
-    let tip_fee =
-        tip.checked_mul(U256::from(gas_used)).ok_or(FrameExecutionError::MaxCostOverflow)?;
-    if !tip_fee.is_zero() {
-        let credited = evm
-            .credit_frame_transaction_account(coinbase, tip_fee)
-            .map_err(|message| FrameExecutionError::Evm { index: 0, message })?;
-        if !credited {
-            return Err(FrameExecutionError::BalanceOverflow { address: coinbase });
-        }
-    }
-
     Ok(())
 }
 
@@ -1573,14 +1599,13 @@ mod tests {
     }
 
     fn approval_tx(sender: Address, nonce: u64, chain_id: u64, frames: Vec<Frame>) -> TxFrame {
-        TxFrame {
-            chain_id: U256::from(chain_id),
-            nonce,
-            sender,
-            frames,
-            max_fee_per_gas: U256::ONE,
-            ..Default::default()
-        }
+        let mut tx =
+            TxFrame { chain_id: U256::from(chain_id), nonce, sender, frames, ..Default::default() };
+        // One wei per gas of budget with a one-wei tip, so `max_cost` is
+        // `max_gas` at a zero base fee and payment approval needs funds.
+        tx.max_fee = U256::from(tx.max_gas());
+        tx.max_priority_fee_per_gas = U256::ONE;
+        tx
     }
 
     fn atomic_create_with_sponsor_tx(
@@ -1628,8 +1653,8 @@ mod tests {
         let context = build_context(&tx, 0, &[], &[], 0, U256::from(123));
 
         assert_eq!(context.nonce, 42);
-        assert_eq!(context.max_cost, U256::from(123));
-        assert!(context.recent_root_references.is_empty());
+        assert_eq!(context.gas_price, U256::from(123));
+        assert_eq!(context.max_fee, tx.max_fee);
         assert_eq!(context.trace, Default::default());
         assert_eq!(context.frames[0].expected_caller, ENTRY_POINT_ADDRESS);
         assert_eq!(context.frames[1].expected_caller, tx.sender);
@@ -1691,6 +1716,76 @@ mod tests {
             second.frame_receipts[0].execution_gas_used,
             outcome.frame_receipts[0].execution_gas_used
         );
+    }
+
+    #[test]
+    fn single_use_keys_require_unused_slots_and_exhaust_them() {
+        let sender = Address::repeat_byte(0x6a);
+        let mut evm = test_evm([(
+            sender,
+            U256::MAX,
+            3,
+            approver_code(flags::APPROVE_EXECUTION_PAYMENT, false),
+        )]);
+        let mut frame = approval_frame(sender, mode::VERIFY, flags::APPROVE_EXECUTION_PAYMENT, 0);
+        frame.state_gas_limit = frame_gas::KEYED_NONCE_FIRST_USE_STATE_GAS;
+        let mut tx = approval_tx(sender, u64::MAX, evm.chain_id(), vec![frame]);
+        tx.envelope = foundry_primitives::FrameEnvelope::Keyed;
+        // Key 0 is an ordinary NONCE_MANAGER key, not the account nonce.
+        tx.nonce_keys = vec![U256::ZERO];
+
+        execute_and_commit(&mut evm, &tx).unwrap();
+        let slot = keyed_nonce_slot(sender, U256::ZERO).into();
+        assert_eq!(
+            evm.db_mut().storage(NONCE_MANAGER_ADDRESS, slot).unwrap(),
+            U256::from(u64::MAX)
+        );
+        assert_eq!(evm.db_mut().basic(sender).unwrap().unwrap().nonce, 3);
+        // The exhausted key can never be selected again.
+        assert!(matches!(
+            execute_frame_tx(&mut evm, &tx),
+            Err(FrameExecutionError::KeyedNonceMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn dependency_frames_receipt_their_full_limit_and_execute_nothing() {
+        let sender = Address::repeat_byte(0x7a);
+        let mut evm = test_evm([(
+            sender,
+            U256::MAX,
+            0,
+            approver_code(flags::APPROVE_EXECUTION_PAYMENT, false),
+        )]);
+        let mut triple = vec![0u8; 31];
+        triple.push(foundry_primitives::dep::LEANSPHINCS_SCHEME);
+        triple.extend_from_slice(&[0xaa; 64]);
+        let dependency = Frame {
+            mode: mode::DEP_VERIFY,
+            gas_limit: foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS,
+            data: triple.into(),
+            ..Default::default()
+        };
+        let tx = approval_tx(
+            sender,
+            0,
+            evm.chain_id(),
+            vec![
+                dependency,
+                approval_frame(sender, mode::VERIFY, flags::APPROVE_EXECUTION_PAYMENT, 0),
+            ],
+        );
+
+        let outcome = execute_and_commit(&mut evm, &tx).unwrap();
+
+        assert_eq!(frame_statuses(&outcome), [STATUS_SUCCESS, STATUS_SUCCESS]);
+        let receipt = &outcome.frame_receipts[0];
+        assert_eq!(
+            receipt.execution_gas_used,
+            foundry_primitives::dep::LEANSPHINCS_VERIFICATION_GAS
+        );
+        assert_eq!(receipt.state_gas_used, 0);
+        assert!(receipt.logs.is_empty());
     }
 
     #[test]
@@ -2302,6 +2397,8 @@ mod tests {
             scheme: foundry_primitives::scheme::SECP256K1,
             ..Default::default()
         }];
+        // The signature raises `max_gas`; keep the budget at one wei per gas.
+        tx.max_fee = U256::from(tx.max_gas());
 
         let outcome = execute_frame_tx(&mut evm, &tx).unwrap();
 
@@ -2801,9 +2898,10 @@ mod tests {
             1,
             vec![approval_frame(sender, mode::DEFAULT, flags::APPROVE_EXECUTION_PAYMENT, 0)],
         );
-        tx.max_fee_per_blob_gas = U256::from(100);
         tx.blob_versioned_hashes = vec![B256::repeat_byte(0x01)];
-        let initial_balance = max_cost(&tx, blob_base_fee).unwrap();
+        tx.max_fee = U256::from(1_000_000_000u64);
+        tx.max_priority_fee_per_gas = U256::ZERO;
+        let initial_balance = tx.fee_budget(0, blob_base_fee.to()).unwrap().max_cost;
         let mut evm = test_evm([(
             sender,
             initial_balance,
@@ -2822,7 +2920,7 @@ mod tests {
     }
 
     #[test]
-    fn settlement_rejects_charges_above_the_precharged_maximum() {
+    fn max_fee_below_the_required_fee_invalidates_before_any_frame() {
         let sender = Address::repeat_byte(0x2f);
         let initial_balance = U256::MAX;
         let mut evm = test_evm([(
@@ -2841,7 +2939,7 @@ mod tests {
 
         assert!(matches!(
             execute_frame_tx(&mut evm, &tx),
-            Err(FrameExecutionError::ChargedExceedsMaxCost)
+            Err(FrameExecutionError::MaxFeeBelowRequired)
         ));
         assert_eq!(evm.db_mut().basic(sender).unwrap().unwrap().balance, initial_balance);
         assert!(!evm.is_frame_transaction_active());

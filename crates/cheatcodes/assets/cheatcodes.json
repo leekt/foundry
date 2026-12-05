@@ -313,7 +313,7 @@
         {
           "name": "mode",
           "ty": "uint8",
-          "description": "Frame mode: 0 DEFAULT, 1 VERIFY, 2 SENDER, 3 POST_TX."
+          "description": "Frame mode: 0 DEFAULT, 1 VERIFY, 2 SENDER, 3 ASSERT, 4 DEP_VERIFY."
         },
         {
           "name": "flags",
@@ -389,27 +389,6 @@
       ]
     },
     {
-      "name": "FrameTxRecentRootReference",
-      "description": "A verified EIP-8272 recent-root reference.",
-      "fields": [
-        {
-          "name": "sourceId",
-          "ty": "bytes32",
-          "description": "Root source identifier."
-        },
-        {
-          "name": "slot",
-          "ty": "uint64",
-          "description": "Consensus slot containing the root."
-        },
-        {
-          "name": "root",
-          "ty": "bytes32",
-          "description": "Opaque root committed by the source."
-        }
-      ]
-    },
-    {
       "name": "FrameTxBalanceDiff",
       "description": "One net balance change. Entries must be ordered by ascending account.",
       "fields": [
@@ -426,7 +405,7 @@
         {
           "name": "balanceAfter",
           "ty": "uint256",
-          "description": "Balance as of the POST_TX frame."
+          "description": "Balance as of the ASSERT frame."
         }
       ]
     },
@@ -452,39 +431,18 @@
         {
           "name": "valueAfter",
           "ty": "uint256",
-          "description": "Value as of the POST_TX frame."
+          "description": "Value as of the ASSERT frame."
         }
       ]
     },
     {
-      "name": "FrameTxDeployedContract",
-      "description": "One newly deployed contract. Entries must be ordered by ascending account.",
-      "fields": [
-        {
-          "name": "account",
-          "ty": "address",
-          "description": "Deployed contract account."
-        },
-        {
-          "name": "codeHash",
-          "ty": "bytes32",
-          "description": "Current non-empty, non-delegation code hash."
-        }
-      ]
-    },
-    {
-      "name": "FrameTxAccountDiff",
-      "description": "Account-level nonce and code-hash changes, ordered by ascending account.",
+      "name": "FrameTxCodeDiff",
+      "description": "One net code-hash change. Entries must be ordered by ascending account.",
       "fields": [
         {
           "name": "account",
           "ty": "address",
           "description": "Changed account."
-        },
-        {
-          "name": "nonceChanged",
-          "ty": "bool",
-          "description": "Whether the nonce differs from transaction pre-state. Nonce values are\n deliberately not exposed."
         },
         {
           "name": "codeHashBefore",
@@ -494,7 +452,28 @@
         {
           "name": "codeHashAfter",
           "ty": "bytes32",
-          "description": "Code hash as of the POST_TX frame."
+          "description": "Code hash as of the ASSERT frame."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxNonceDiff",
+      "description": "One net nonce change. Entries must be ordered by ascending account.",
+      "fields": [
+        {
+          "name": "account",
+          "ty": "address",
+          "description": "Changed account."
+        },
+        {
+          "name": "nonceBefore",
+          "ty": "uint64",
+          "description": "Nonce at transaction start."
+        },
+        {
+          "name": "nonceAfter",
+          "ty": "uint64",
+          "description": "Nonce as of the ASSERT frame."
         }
       ]
     },
@@ -521,7 +500,7 @@
     },
     {
       "name": "FrameTxTrace",
-      "description": "A precomputed EIP-7906 transaction trace for POST_TX introspection.\n Balance, account, and deployment entries must be ordered by account;\n storage entries by `(account, key)`; events remain in emission order.",
+      "description": "A precomputed EIP-7906 transaction trace for ASSERT introspection.\n Balance, code, and nonce entries must be ordered by account;\n storage entries by `(account, key)`; events remain in emission order.",
       "fields": [
         {
           "name": "balanceDiffs",
@@ -534,14 +513,14 @@
           "description": "Net storage changes."
         },
         {
-          "name": "deployedContracts",
-          "ty": "FrameTxDeployedContract[]",
-          "description": "Contracts deployed by the transaction."
+          "name": "codeDiffs",
+          "ty": "FrameTxCodeDiff[]",
+          "description": "Net code-hash changes."
         },
         {
-          "name": "accountDiffs",
-          "ty": "FrameTxAccountDiff[]",
-          "description": "Account-level nonce and code-hash changes."
+          "name": "nonceDiffs",
+          "ty": "FrameTxNonceDiff[]",
+          "description": "Net nonce changes."
         },
         {
           "name": "events",
@@ -585,24 +564,19 @@
           "description": "The canonical signature hash, reported by `TXPARAM(0x08)`."
         },
         {
-          "name": "maxCost",
-          "ty": "uint256",
-          "description": "Maximum cost the payer may be charged, reported by `TXPARAM(0x06)`."
-        },
-        {
           "name": "maxPriorityFeePerGas",
           "ty": "uint256",
           "description": "Maximum priority fee per gas, reported by `TXPARAM(0x03)`."
         },
         {
-          "name": "maxFeePerGas",
+          "name": "maxFee",
           "ty": "uint256",
-          "description": "Maximum fee per gas, reported by `TXPARAM(0x04)`."
+          "description": "Total fee budget in wei, reported by `TXPARAM(0x04)`."
         },
         {
-          "name": "maxFeePerBlobGas",
+          "name": "gasPrice",
           "ty": "uint256",
-          "description": "Maximum fee per blob gas, reported by `TXPARAM(0x05)`."
+          "description": "Effective gas price, reported by `GASPRICE`."
         },
         {
           "name": "blobCount",
@@ -623,11 +597,6 @@
           "name": "signatures",
           "ty": "FrameTxSignature[]",
           "description": "Every signature entry, in order."
-        },
-        {
-          "name": "recentRootReferences",
-          "ty": "FrameTxRecentRootReference[]",
-          "description": "Verified recent-root references in transaction order."
         },
         {
           "name": "trace",
@@ -11354,13 +11323,13 @@
         "declaration": "function setFrameTx(FrameTx calldata frameTx) external;",
         "visibility": "external",
         "mutability": "",
-        "signature": "setFrameTx((address,uint64,uint64,bytes32,uint256,uint256,uint256,uint256,uint64,uint64,(uint8,uint8,address,uint64,uint64,uint256,bytes,uint8,uint64,uint64)[],(uint8,address,bytes32,bytes)[],(bytes32,uint64,bytes32)[],((address,uint256,uint256)[],(address,uint256,uint256,uint256)[],(address,bytes32)[],(address,bool,bytes32,bytes32)[],(address,bytes32[],bytes)[],uint256,address),uint64))",
-        "selector": "0x0c9c5d43",
+        "signature": "setFrameTx((address,uint64,uint64,bytes32,uint256,uint256,uint256,uint64,uint64,(uint8,uint8,address,uint64,uint64,uint256,bytes,uint8,uint64,uint64)[],(uint8,address,bytes32,bytes)[],((address,uint256,uint256)[],(address,uint256,uint256,uint256)[],(address,bytes32,bytes32)[],(address,uint64,uint64)[],(address,bytes32[],bytes)[],uint256,address),uint64))",
+        "selector": "0x0f32afcf",
         "selectorBytes": [
-          12,
-          156,
-          93,
-          67
+          15,
+          50,
+          175,
+          207
         ]
       },
       "group": "evm",

@@ -44,11 +44,10 @@ use revm::{
     bytecode::Bytecode,
     context::{Block, Cfg, ContextTr, Host, JournalTr, Transaction, result::ExecutionResult},
     context_interface::host::{
-        FrameInfo, FrameSigInfo, FrameTxAccountDiff as RevmFrameTxAccountDiff,
-        FrameTxBalanceDiff as RevmFrameTxBalanceDiff, FrameTxContext,
-        FrameTxDeployedContract as RevmFrameTxDeployedContract, FrameTxEvent as RevmFrameTxEvent,
-        FrameTxRecentRootReference as RevmFrameTxRecentRootReference,
-        FrameTxStorageDiff as RevmFrameTxStorageDiff, FrameTxTrace as RevmFrameTxTrace,
+        FrameInfo, FrameSigInfo, FrameTxBalanceDiff as RevmFrameTxBalanceDiff,
+        FrameTxCodeDiff as RevmFrameTxCodeDiff, FrameTxContext, FrameTxEvent as RevmFrameTxEvent,
+        FrameTxNonceDiff as RevmFrameTxNonceDiff, FrameTxStorageDiff as RevmFrameTxStorageDiff,
+        FrameTxTrace as RevmFrameTxTrace,
     },
     inspector::JournalExt,
     primitives::{KECCAK_EMPTY, eip3860::MAX_INITCODE_SIZE, hardfork::SpecId},
@@ -621,15 +620,6 @@ impl Cheatcode for setFrameTxCall {
                 signature: sig.signature.clone(),
             })
             .collect();
-        let recent_root_references = frameTx
-            .recentRootReferences
-            .iter()
-            .map(|reference| RevmFrameTxRecentRootReference {
-                source_id: reference.sourceId,
-                slot: reference.slot,
-                root: reference.root,
-            })
-            .collect();
         let trace = RevmFrameTxTrace {
             balance_diffs: frameTx
                 .trace
@@ -652,24 +642,24 @@ impl Cheatcode for setFrameTxCall {
                     after: diff.valueAfter,
                 })
                 .collect(),
-            deployed_contracts: frameTx
+            code_diffs: frameTx
                 .trace
-                .deployedContracts
+                .codeDiffs
                 .iter()
-                .map(|deployment| RevmFrameTxDeployedContract {
-                    address: deployment.account,
-                    code_hash: deployment.codeHash,
+                .map(|diff| RevmFrameTxCodeDiff {
+                    address: diff.account,
+                    before: diff.codeHashBefore,
+                    after: diff.codeHashAfter,
                 })
                 .collect(),
-            account_diffs: frameTx
+            nonce_diffs: frameTx
                 .trace
-                .accountDiffs
+                .nonceDiffs
                 .iter()
-                .map(|diff| RevmFrameTxAccountDiff {
+                .map(|diff| RevmFrameTxNonceDiff {
                     address: diff.account,
-                    nonce_changed: diff.nonceChanged,
-                    code_hash_before: diff.codeHashBefore,
-                    code_hash_after: diff.codeHashAfter,
+                    before: diff.nonceBefore,
+                    after: diff.nonceAfter,
                 })
                 .collect(),
             events: frameTx
@@ -690,16 +680,14 @@ impl Cheatcode for setFrameTxCall {
             sender: frameTx.sender,
             nonce: frameTx.nonce,
             sig_hash: frameTx.sigHash,
-            max_cost: frameTx.maxCost,
             max_priority_fee_per_gas: frameTx.maxPriorityFeePerGas,
-            max_fee_per_gas: frameTx.maxFeePerGas,
-            max_fee_per_blob_gas: frameTx.maxFeePerBlobGas,
+            max_fee: frameTx.maxFee,
+            gas_price: frameTx.gasPrice,
             blob_count: frameTx.blobCount,
             state_gas_left: frameTx.stateGasLeft,
             frame_index: frameTx.frameIndex,
             frames,
             signatures,
-            recent_root_references,
             trace,
             approvable_scopes: frameTx.approvableScopes,
             approved_scope: 0,

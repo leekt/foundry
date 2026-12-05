@@ -35,6 +35,43 @@ pub mod mode {
     pub const VERIFY: u8 = 1;
     /// Execute the frame as `tx.sender`.
     pub const SENDER: u8 = 2;
+    /// EIP-8288 dependency verification frame. Never executed: its data
+    /// declares `(scheme, data_hash, verification_key_hash)` triples that the
+    /// block's recursive STARK must prove.
+    pub const DEP_VERIFY: u8 = 4;
+}
+
+/// EIP-8288 dependency schemes and limits.
+pub mod dep {
+    /// leanSPHINCS signature dependency.
+    pub const LEANSPHINCS_SCHEME: u8 = 0x10;
+    /// leanSTARK proof dependency. Reserved: a frame that uses it is invalid
+    /// until EIP-8288 defines `get_deps_hash` for it.
+    pub const LEANSTARK_SCHEME: u8 = 0x11;
+    /// Byte length of one encoded triple.
+    pub const TRIPLE_LENGTH: usize = 96;
+    /// `MAX_DEPENDENCIES_PER_FRAME`.
+    pub const MAX_DEPENDENCIES_PER_FRAME: usize = 256;
+    /// `LEANSPHINCS_VERIFICATION_GAS`: the frame's `limits.execution` per triple.
+    pub const LEANSPHINCS_VERIFICATION_GAS: u64 = 3000;
+    /// `LEANSTARK_VERIFICATION_GAS`: also the per-triple `dependency_proof_gas`.
+    pub const LEANSTARK_VERIFICATION_GAS: u64 = 30000;
+    /// `MAX_SIGS_PER_TX`: mempool limit on deduplicated leanSPHINCS dependencies.
+    pub const MAX_SIGS_PER_TX: usize = 16;
+}
+
+/// One EIP-8288 dependency `(scheme, data_hash, verification_key_hash)`.
+///
+/// Field order gives the triple ordering `deduplicate_and_sort` uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dependency {
+    /// Verification scheme, the last byte of the 32-byte scheme word.
+    pub scheme: u8,
+    /// Message hash (leanSPHINCS) or public-inputs hash (leanSTARK).
+    pub data_hash: B256,
+    /// leanSPHINCS public key `PK.seed || PK.root`, or the STARK vk hash.
+    pub verification_key_hash: B256,
 }
 
 /// Frame flags.
@@ -106,6 +143,9 @@ pub mod gas {
     /// `KEYED_NONCE_FIRST_USE_STATE_GAS`: charged to the approving frame for every
     /// selected non-zero key whose slot is still absent.
     pub const KEYED_NONCE_FIRST_USE_STATE_GAS: u64 = 64 * 1530;
+    /// `KEYED_NONCE_ACCESS_COST = COLD_STORAGE_ACCESS + STORAGE_WRITE`
+    /// (EIP-8038): intrinsic and floor cost per selected key.
+    pub const KEYED_NONCE_ACCESS_COST: u64 = 2100 + 10_000;
     /// `MAX_NONCE_KEYS`: most keys one envelope may select.
     pub const MAX_NONCE_KEYS: usize = 16;
     /// `MAX_NONCE_SEQ`: the exhausted sequence; a key at this value cannot advance.
@@ -125,25 +165,29 @@ pub mod gas {
 pub const ENTRY_POINT_ADDRESS: Address =
     Address::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa]);
 
-/// `EXPIRY_VERIFIER`: the predeploy holding the expiry verifier code.
+/// `EXPIRY_VERIFIER`: where the canonical keyless deployment transaction
+/// (synthetic sender `0xE514C70E18d981A9A72E83C30db9c13e05a50b97`, nonce 0)
+/// creates the expiry verifier.
+/// It is an ordinary contract, not a protocol predeploy.
 pub const EXPIRY_VERIFIER_ADDRESS: Address =
-    Address::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x41]);
+    alloy_primitives::address!("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf");
 
-/// Canonical EIP-8141 expiry verifier runtime installed at [`EXPIRY_VERIFIER_ADDRESS`].
+/// Canonical EIP-8141 expiry verifier runtime deployed at [`EXPIRY_VERIFIER_ADDRESS`].
 pub const EXPIRY_VERIFIER_RUNTIME_CODE: &[u8] =
     &alloy_primitives::hex!("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd");
 
 /// `NONCE_MANAGER` (EIP-8250): protocol-managed keyed-nonce storage.
 pub const NONCE_MANAGER_ADDRESS: Address =
-    Address::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x82, 0x50]);
+    alloy_primitives::address!("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7");
 
 /// `NONCE_MANAGER_CODE` (EIP-8250): `revert(0, 0)`, so ordinary calls fail.
 pub const NONCE_MANAGER_CODE: &[u8] = &alloy_primitives::hex!("60006000fd");
 
 /// `RECENT_ROOT_ADDRESS` (EIP-8272): recent-root commitments and verification.
-/// Canonical code is `TBD` upstream; the toolkit does not install this account.
+/// Upstream deploys it with a keyless transaction; the toolkit does not install
+/// it, since its commitments need consensus slot numbers anvil does not track.
 pub const RECENT_ROOT_ADDRESS: Address =
-    Address::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x82, 0x72]);
+    alloy_primitives::address!("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff");
 
 /// EIP-8250 `slot(sender, nonce_key) = keccak256(left_pad_32(sender) || key)`.
 pub fn keyed_nonce_slot(sender: Address, nonce_key: U256) -> B256 {
@@ -293,9 +337,25 @@ impl Frame {
         self.target.unwrap_or(sender)
     }
 
+    /// Returns whether this is an EIP-8288 dependency verification frame.
+    pub const fn is_dep_verify(&self) -> bool {
+        self.mode == mode::DEP_VERIFY
+    }
+
+    /// The `(scheme, data_hash, verification_key_hash)` triples in `data`
+    /// (EIP-8288 `frame.data_triples`). Trailing bytes short of a full triple
+    /// are ignored; [`TxFrame::validate`] rejects such a frame.
+    pub fn data_triples(&self) -> impl Iterator<Item = Dependency> + '_ {
+        self.data.chunks_exact(dep::TRIPLE_LENGTH).map(|chunk| Dependency {
+            scheme: chunk[31],
+            data_hash: B256::from_slice(&chunk[32..64]),
+            verification_key_hash: B256::from_slice(&chunk[64..96]),
+        })
+    }
+
     /// Returns whether this is an expiry verifier frame: a `VERIFY` frame
     /// targeting `EXPIRY_VERIFIER`. Frames in other modes that happen to target
-    /// that address are ordinary calls into the predeploy.
+    /// that address are ordinary calls into the contract.
     pub fn is_expiry_verifier(&self) -> bool {
         self.mode == mode::VERIFY && self.target == Some(EXPIRY_VERIFIER_ADDRESS)
     }
@@ -473,9 +533,8 @@ pub struct TxFrame {
     /// EIP-8250 `nonce_seq` of a keyed-nonce envelope.
     #[serde(with = "alloy_serde::quantity")]
     pub nonce: u64,
-    /// EIP-8250 `nonce_keys`. Empty means the baseline key set `[0]`, which
-    /// aliases the sender's account nonce. Only a keyed-nonce envelope may select
-    /// non-zero keys; see [`Self::wire_nonce_keys`].
+    /// EIP-8250 `nonce_keys`. Empty selects the sender's legacy account nonce;
+    /// key 0 is an ordinary key. Only a keyed-nonce envelope may carry keys.
     #[serde(default)]
     pub nonce_keys: Vec<U256>,
     /// The declared sender. A frame transaction carries no outer signature, so
@@ -485,15 +544,14 @@ pub struct TxFrame {
     pub frames: Vec<Frame>,
     /// The signature entries.
     pub signatures: Vec<FrameSignature>,
-    /// `maxPriorityFeePerGas`.
+    /// `fees.max_fee`: the total fee budget, in wei, for all execution,
+    /// state and blob gas.
     ///
     /// The wire field is 256 bits, but local Alloy/REVM fee APIs use `u128`;
     /// [`Self::validate`] rejects values that cannot be represented locally.
+    pub max_fee: U256,
+    /// `fees.max_priority_fee_per_gas`.
     pub max_priority_fee_per_gas: U256,
-    /// `maxFeePerGas`.
-    pub max_fee_per_gas: U256,
-    /// `maxFeePerBlobGas`.
-    pub max_fee_per_blob_gas: U256,
     /// EIP-4844 blob versioned hashes.
     pub blob_versioned_hashes: Vec<B256>,
     /// The wire layout this transaction encodes and hashes in.
@@ -501,15 +559,62 @@ pub struct TxFrame {
     pub envelope: FrameEnvelope,
 }
 
+/// The EIP-8141 fee budget of a transaction at one block's base fees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameFeeBudget {
+    /// `base_fee_per_gas` of the including block.
+    pub base_fee_per_gas: U256,
+    /// `blob_gas * blob_base_fee`.
+    pub blob_fee: U256,
+    /// `max_gas * base_fee_per_gas + blob_fee`: the worst-case base-fee charge.
+    pub required_max_fee: U256,
+    /// `min(max_priority_fee_per_gas * max_gas, max_fee - required_max_fee)`.
+    pub max_priority_fee: U256,
+    /// `required_max_fee + max_priority_fee`: collected from the payer on approval.
+    pub max_cost: U256,
+    /// `base_fee_per_gas + max_priority_fee // max_gas`, what `GASPRICE` returns.
+    pub gas_price: U256,
+    max_priority_fee_per_gas: U256,
+}
+
+/// Final fee split of a settled frame transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameFeeSettlement {
+    /// `gas_used * base_fee_per_gas + blob_fee`, burned.
+    pub base_fee_paid: U256,
+    /// Tip credited to the coinbase.
+    pub priority_fee_paid: U256,
+    /// Returned to the payer.
+    pub payer_refund: U256,
+}
+
+impl FrameFeeBudget {
+    /// Splits `max_cost` for the final `gas_used` (EIP-8141 settlement).
+    ///
+    /// With `gas_used <= max_gas`, `base_fee_paid <= required_max_fee <=
+    /// max_cost`, so no part is negative and the payer never pays more than
+    /// `max_fee`.
+    pub fn settle(&self, gas_used: u64) -> FrameFeeSettlement {
+        let gas_used = U256::from(gas_used);
+        let base_fee_paid = gas_used * self.base_fee_per_gas + self.blob_fee;
+        let priority_fee_paid = (self.max_priority_fee_per_gas * gas_used)
+            .min(self.max_cost.saturating_sub(base_fee_paid));
+        FrameFeeSettlement {
+            base_fee_paid,
+            priority_fee_paid,
+            payer_refund: self.max_cost.saturating_sub(base_fee_paid + priority_fee_paid),
+        }
+    }
+}
+
+/// EIP-8250 key-set rules: at most `MAX_NONCE_KEYS`, strictly increasing.
+/// `[]` selects the legacy account nonce; key `0` is an ordinary key.
 fn validate_nonce_keys(keys: &[U256]) -> Result<(), FrameTxError> {
-    if keys.is_empty() || keys.len() > gas::MAX_NONCE_KEYS {
+    if keys.len() > gas::MAX_NONCE_KEYS {
         return Err(FrameTxError::NonceKeyCount(keys.len()));
     }
     if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(FrameTxError::NonceKeysNotIncreasing);
-    }
-    if keys.len() > 1 && keys[0].is_zero() {
-        return Err(FrameTxError::ZeroNonceKeyNotAlone);
     }
     Ok(())
 }
@@ -520,86 +625,80 @@ impl TxFrame {
         matches!(self.envelope, FrameEnvelope::Keyed)
     }
 
-    /// The selected nonce key set as it appears on the wire: an empty
-    /// [`Self::nonce_keys`] is the baseline `[0]`.
-    pub fn wire_nonce_keys(&self) -> Vec<U256> {
-        if self.nonce_keys.is_empty() { vec![U256::ZERO] } else { self.nonce_keys.clone() }
-    }
-
     /// Whether replay protection runs on `NONCE_MANAGER` keys rather than the
-    /// sender's account nonce (`nonce_keys != [0]`).
+    /// sender's account nonce (`nonce_keys != []`).
     pub fn uses_keyed_nonces(&self) -> bool {
-        !(self.nonce_keys.is_empty() || self.nonce_keys == [U256::ZERO])
+        !self.nonce_keys.is_empty()
     }
 
-    /// EIP-8250 `nonce_keys_hash(tx)` over [`Self::wire_nonce_keys`].
+    /// EIP-8250 `nonce_keys_hash(tx)`.
     pub fn nonce_keys_hash(&self) -> B256 {
-        nonce_keys_hash(&self.wire_nonce_keys())
+        nonce_keys_hash(&self.nonce_keys)
     }
 
-    /// Payload length of the nested `fees = [priority, max, blob]` list.
-    fn fees_payload_length(&self) -> usize {
-        self.max_priority_fee_per_gas.length()
-            + self.max_fee_per_gas.length()
-            + self.max_fee_per_blob_gas.length()
+    /// Whether this is EIP-8250's single-use form: non-empty keys with
+    /// `nonce_seq == MAX_NONCE_SEQ`.
+    pub fn is_single_use(&self) -> bool {
+        self.uses_keyed_nonces() && self.nonce == gas::MAX_NONCE_SEQ
+    }
+
+    fn encode_fees(&self, out: &mut dyn BufMut) {
+        let payload_length = self.max_fee.length() + self.max_priority_fee_per_gas.length();
+        Header { list: true, payload_length }.encode(out);
+        self.max_fee.encode(out);
+        self.max_priority_fee_per_gas.encode(out);
+    }
+
+    /// The RLP payload items in [`Self::envelope`] form, without the list
+    /// header. With `elide`, every empty-`msg` signature's raw bytes are
+    /// replaced by their length, as the canonical signature hash requires.
+    fn payload_body(&self, elide: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        self.chain_id.encode(&mut body);
+        if self.is_keyed() {
+            self.nonce_keys.encode(&mut body);
+        }
+        self.nonce.encode(&mut body);
+        self.sender.encode(&mut body);
+        self.frames.encode(&mut body);
+        if elide {
+            let mut signatures = Vec::new();
+            for sig in &self.signatures {
+                if sig.msg.is_empty() {
+                    let length = sig.signature.len() as u64;
+                    let payload_length = sig.scheme.length()
+                        + sig.signer.length()
+                        + sig.msg.length()
+                        + length.length();
+                    Header { list: true, payload_length }.encode(&mut signatures);
+                    sig.scheme.encode(&mut signatures);
+                    sig.signer.encode(&mut signatures);
+                    sig.msg.encode(&mut signatures);
+                    length.encode(&mut signatures);
+                } else {
+                    sig.encode(&mut signatures);
+                }
+            }
+            Header { list: true, payload_length: signatures.len() }.encode(&mut body);
+            body.extend_from_slice(&signatures);
+        } else {
+            self.signatures.encode(&mut body);
+        }
+        self.encode_fees(&mut body);
+        self.blob_versioned_hashes.encode(&mut body);
+        body
     }
 
     fn rlp_payload_length(&self) -> usize {
-        match self.envelope {
-            FrameEnvelope::Baseline => {
-                let fees = self.fees_payload_length();
-                self.chain_id.length()
-                    + self.nonce.length()
-                    + self.sender.length()
-                    + self.frames.length()
-                    + self.signatures.length()
-                    + fees
-                    + length_of_length(fees)
-                    + self.blob_versioned_hashes.length()
-            }
-            FrameEnvelope::Keyed => {
-                self.chain_id.length()
-                    + self.wire_nonce_keys().length()
-                    + self.nonce.length()
-                    + self.sender.length()
-                    + self.frames.length()
-                    + self.signatures.length()
-                    + self.fees_payload_length()
-                    + length_of_length(self.fees_payload_length())
-                    + self.blob_versioned_hashes.length()
-            }
-        }
+        // ponytail: encodes once to measure; frame transactions are small.
+        self.payload_body(false).len()
     }
 
     /// Encodes the RLP payload (without the type byte) in [`Self::envelope`] form.
     pub fn encode_payload(&self, out: &mut dyn BufMut) {
-        Header { list: true, payload_length: self.rlp_payload_length() }.encode(out);
-        self.chain_id.encode(out);
-        match self.envelope {
-            FrameEnvelope::Baseline => {
-                self.nonce.encode(out);
-                self.sender.encode(out);
-                self.frames.encode(out);
-                self.signatures.encode(out);
-                Header { list: true, payload_length: self.fees_payload_length() }.encode(out);
-                self.max_priority_fee_per_gas.encode(out);
-                self.max_fee_per_gas.encode(out);
-                self.max_fee_per_blob_gas.encode(out);
-                self.blob_versioned_hashes.encode(out);
-            }
-            FrameEnvelope::Keyed => {
-                self.wire_nonce_keys().encode(out);
-                self.nonce.encode(out);
-                self.sender.encode(out);
-                self.frames.encode(out);
-                self.signatures.encode(out);
-                Header { list: true, payload_length: self.fees_payload_length() }.encode(out);
-                self.max_priority_fee_per_gas.encode(out);
-                self.max_fee_per_gas.encode(out);
-                self.max_fee_per_blob_gas.encode(out);
-                self.blob_versioned_hashes.encode(out);
-            }
-        }
+        let body = self.payload_body(false);
+        Header { list: true, payload_length: body.len() }.encode(out);
+        out.put_slice(&body);
     }
 
     fn payload_length_with_header(&self) -> usize {
@@ -618,60 +717,35 @@ impl TxFrame {
             None => return Err(alloy_rlp::Error::InputTooShort),
             Some(&first) => first >= alloy_rlp::EMPTY_LIST_CODE,
         };
-        let this = if keyed {
+        let nonce_keys = if keyed {
             let nonce_keys = Vec::<U256>::decode(&mut payload)?;
             validate_nonce_keys(&nonce_keys)
                 .map_err(|_| alloy_rlp::Error::Custom("invalid nonce_keys"))?;
-            let nonce = u64::decode(&mut payload)?;
-            let sender = Address::decode(&mut payload)?;
-            let frames = Vec::<Frame>::decode(&mut payload)?;
-            let signatures = Vec::<FrameSignature>::decode(&mut payload)?;
-            let mut fees = Header::decode_bytes(&mut payload, true)?;
-            let max_priority_fee_per_gas = U256::decode(&mut fees)?;
-            let max_fee_per_gas = U256::decode(&mut fees)?;
-            let max_fee_per_blob_gas = U256::decode(&mut fees)?;
-            if !fees.is_empty() {
-                return Err(alloy_rlp::Error::UnexpectedLength);
-            }
-            let blob_versioned_hashes = Vec::<B256>::decode(&mut payload)?;
-            Self {
-                chain_id,
-                nonce,
-                nonce_keys,
-                sender,
-                frames,
-                signatures,
-                max_priority_fee_per_gas,
-                max_fee_per_gas,
-                max_fee_per_blob_gas,
-                blob_versioned_hashes,
-                envelope: FrameEnvelope::Keyed,
-            }
+            nonce_keys
         } else {
-            let nonce = u64::decode(&mut payload)?;
-            let sender = Address::decode(&mut payload)?;
-            let frames = Vec::<Frame>::decode(&mut payload)?;
-            let signatures = Vec::<FrameSignature>::decode(&mut payload)?;
-            let mut fees = Header::decode_bytes(&mut payload, true)?;
-            let max_priority_fee_per_gas = U256::decode(&mut fees)?;
-            let max_fee_per_gas = U256::decode(&mut fees)?;
-            let max_fee_per_blob_gas = U256::decode(&mut fees)?;
-            if !fees.is_empty() {
-                return Err(alloy_rlp::Error::UnexpectedLength);
-            }
-            Self {
-                chain_id,
-                nonce,
-                nonce_keys: Vec::new(),
-                sender,
-                frames,
-                signatures,
-                max_priority_fee_per_gas,
-                max_fee_per_gas,
-                max_fee_per_blob_gas,
-                blob_versioned_hashes: Vec::<B256>::decode(&mut payload)?,
-                envelope: FrameEnvelope::Baseline,
-            }
+            Vec::new()
+        };
+        let nonce = u64::decode(&mut payload)?;
+        let sender = Address::decode(&mut payload)?;
+        let frames = Vec::<Frame>::decode(&mut payload)?;
+        let signatures = Vec::<FrameSignature>::decode(&mut payload)?;
+        let mut fees = Header::decode_bytes(&mut payload, true)?;
+        let max_fee = U256::decode(&mut fees)?;
+        let max_priority_fee_per_gas = U256::decode(&mut fees)?;
+        if !fees.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        let this = Self {
+            chain_id,
+            nonce,
+            nonce_keys,
+            sender,
+            frames,
+            signatures,
+            max_fee,
+            max_priority_fee_per_gas,
+            blob_versioned_hashes: Vec::<B256>::decode(&mut payload)?,
+            envelope: if keyed { FrameEnvelope::Keyed } else { FrameEnvelope::Baseline },
         };
         if !payload.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
@@ -679,31 +753,71 @@ impl TxFrame {
         Ok(this)
     }
 
-    /// EIP-8250 data pricing: `rlp(nonce_keys) || rlp(nonce_seq)`.
-    /// Empty for a baseline envelope, whose scalar nonce is not data.
+    /// EIP-8250 `nonce_calldata = rlp(nonce_keys) || priced_nonce_seq`, where
+    /// the single-use `MAX_NONCE_SEQ` is exempt. Empty for a baseline
+    /// envelope, whose scalar nonce is not data.
     fn envelope_calldata(&self) -> Vec<u8> {
         if !self.is_keyed() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        self.wire_nonce_keys().encode(&mut out);
-        self.nonce.encode(&mut out);
+        self.nonce_keys.encode(&mut out);
+        if !self.is_single_use() {
+            self.nonce.encode(&mut out);
+        }
         out
+    }
+
+    /// EIP-8250 `keyed_nonce_access_cost`, added to the intrinsic gas and the
+    /// calldata floor.
+    fn keyed_nonce_access_cost(&self) -> Option<u64> {
+        (self.nonce_keys.len() as u64).checked_mul(gas::KEYED_NONCE_ACCESS_COST)
     }
 
     /// Computes the canonical signature hash.
     ///
-    /// The raw signature bytes of every entry with an empty `msg` are elided
-    /// before hashing, so that an entry signing the canonical hash does not have
-    /// to commit to itself.
+    /// The raw signature bytes of every entry with an empty `msg` are replaced
+    /// by their byte length, RLP-encoded as an unsigned integer: an entry
+    /// signing the canonical hash does not commit to itself, but its length,
+    /// and with it the intrinsic gas, is still committed.
     pub fn signature_hash(&self) -> B256 {
-        let mut elided = self.clone();
-        for signature in &mut elided.signatures {
-            if signature.msg.is_empty() {
-                signature.signature = Bytes::new();
-            }
-        }
-        elided.hash_slow()
+        let body = self.payload_body(true);
+        let mut buf = Vec::with_capacity(body.len() + 10);
+        buf.put_u8(FRAME_TX_TYPE_ID);
+        Header { list: true, payload_length: body.len() }.encode(&mut buf);
+        buf.extend_from_slice(&body);
+        keccak256(&buf)
+    }
+
+    /// Every EIP-8288 dependency triple, duplicates included, in frame order
+    /// (`dependency_triples(tx)`).
+    pub fn dependency_triples(&self) -> impl Iterator<Item = Dependency> + '_ {
+        self.frames.iter().filter(|frame| frame.is_dep_verify()).flat_map(Frame::data_triples)
+    }
+
+    /// EIP-8288 `dependencies(tx)`: every declared triple, with a zero
+    /// `data_hash` standing for the canonical signature hash, deduplicated and
+    /// sorted.
+    pub fn dependencies(&self) -> Vec<Dependency> {
+        let mut sig_hash = None;
+        let mut deps = self
+            .dependency_triples()
+            .map(|mut dep| {
+                if dep.data_hash.is_zero() {
+                    dep.data_hash = *sig_hash.get_or_insert_with(|| self.signature_hash());
+                }
+                dep
+            })
+            .collect::<Vec<_>>();
+        deps.sort_unstable();
+        deps.dedup();
+        deps
+    }
+
+    /// EIP-8288 `dependency_proof_gas(tx)`: `LEANSTARK_VERIFICATION_GAS` per
+    /// declared triple, added to both the intrinsic gas and the calldata floor.
+    pub fn dependency_proof_gas(&self) -> Option<u64> {
+        (self.dependency_triples().count() as u64).checked_mul(dep::LEANSTARK_VERIFICATION_GAS)
     }
 
     /// Sum of all frame execution gas limits, or `None` on overflow.
@@ -760,9 +874,15 @@ impl TxFrame {
             total = total.checked_add(tokens_in(&frame.data))?;
         }
         for sig in &self.signatures {
-            for field in [&sig.signer, &sig.msg, &sig.signature] {
-                total = total.checked_add(tokens_in(field))?;
-            }
+            total = total.checked_add(tokens_in(&sig.signer))?.checked_add(tokens_in(&sig.msg))?;
+            // Bytes elided from the canonical signature hash are priced as if
+            // all non-zero, so their cost depends only on the committed length.
+            let signature_tokens = if sig.msg.is_empty() {
+                (sig.signature.len() as u64).checked_mul(gas::TOKEN_PER_NON_ZERO_BYTE)?
+            } else {
+                tokens_in(&sig.signature)
+            };
+            total = total.checked_add(signature_tokens)?;
         }
         total = total.checked_add(tokens_in(&self.envelope_calldata()))?;
         Some(total)
@@ -799,7 +919,9 @@ impl TxFrame {
             .checked_mul(gas::PER_FRAME_COST)?
             .checked_add(gas::INTRINSIC_COST)?
             .checked_add(self.signature_verification_cost()?)?
-            .checked_add(self.value_transfer_cost()?)
+            .checked_add(self.value_transfer_cost()?)?
+            .checked_add(self.dependency_proof_gas()?)?
+            .checked_add(self.keyed_nonce_access_cost()?)
     }
 
     /// Computes `(standard_gas_limit, calldata_floor_gas, max_gas)`.
@@ -836,6 +958,28 @@ impl TxFrame {
         DATA_GAS_PER_BLOB * self.blob_versioned_hashes.len() as u64
     }
 
+    /// The fee budget at the given base fees, or `None` when the transaction
+    /// is invalid for them (`max_fee < required_max_fee`) or its gas figures
+    /// overflow.
+    pub fn fee_budget(&self, base_fee_per_gas: u64, blob_base_fee: u128) -> Option<FrameFeeBudget> {
+        let max_gas = U256::from(self.gas_limits()?.2);
+        let base_fee_per_gas = U256::from(base_fee_per_gas);
+        let blob_fee = U256::from(self.blob_gas()).checked_mul(U256::from(blob_base_fee))?;
+        let required_max_fee = max_gas.checked_mul(base_fee_per_gas)?.checked_add(blob_fee)?;
+        let headroom = self.max_fee.checked_sub(required_max_fee)?;
+        let max_priority_fee = self.max_priority_fee_per_gas.saturating_mul(max_gas).min(headroom);
+        Some(FrameFeeBudget {
+            base_fee_per_gas,
+            blob_fee,
+            required_max_fee,
+            max_priority_fee,
+            max_cost: required_max_fee + max_priority_fee,
+            // max_gas includes FRAME_TX_INTRINSIC_COST, so it is never zero.
+            gas_price: base_fee_per_gas + max_priority_fee / max_gas,
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas,
+        })
+    }
+
     /// Performs the static validity checks on the envelope (EIP-8141
     /// `validate_frame_tx`).
     ///
@@ -850,14 +994,8 @@ impl TxFrame {
         if self.max_priority_fee_per_gas > max_u128 {
             return Err(FrameTxError::MaxPriorityFeePerGasOverflow);
         }
-        if self.max_fee_per_gas > max_u128 {
-            return Err(FrameTxError::MaxFeePerGasOverflow);
-        }
-        if self.max_fee_per_blob_gas > max_u128 {
-            return Err(FrameTxError::MaxFeePerBlobGasOverflow);
-        }
-        if self.max_priority_fee_per_gas > self.max_fee_per_gas {
-            return Err(FrameTxError::PriorityFeeAboveMaxFee);
+        if self.max_fee > max_u128 {
+            return Err(FrameTxError::MaxFeeOverflow);
         }
         // EIP-4844 blob constraints. The frame path does not run the ordinary
         // pre-check, so the versioned hashes have to be validated here.
@@ -866,9 +1004,6 @@ impl TxFrame {
                 return Err(FrameTxError::BlobHashVersion(i));
             }
         }
-        if self.blob_versioned_hashes.is_empty() && !self.max_fee_per_blob_gas.is_zero() {
-            return Err(FrameTxError::BlobFeeWithoutBlobs);
-        }
 
         match self.envelope {
             FrameEnvelope::Baseline => {
@@ -876,12 +1011,17 @@ impl TxFrame {
                 if self.uses_keyed_nonces() {
                     return Err(FrameTxError::KeyedNoncesOnBaselineEnvelope);
                 }
+                // EIP-8141: `tx.nonce < 2**64 - 1`, so the nonce can advance.
+                if self.nonce == u64::MAX {
+                    return Err(FrameTxError::NonceOverflow);
+                }
             }
             FrameEnvelope::Keyed => {
                 // EIP-8250 static rules.
-                let keys = self.wire_nonce_keys();
-                validate_nonce_keys(&keys)?;
-                if self.nonce >= gas::MAX_NONCE_SEQ {
+                validate_nonce_keys(&self.nonce_keys)?;
+                // `nonce_seq == MAX_NONCE_SEQ` is the single-use form, which
+                // needs keys; the legacy domain cannot advance past it.
+                if self.nonce_keys.is_empty() && self.nonce == gas::MAX_NONCE_SEQ {
                     return Err(FrameTxError::NonceSeqExhausted);
                 }
             }
@@ -909,7 +1049,12 @@ impl TxFrame {
         let mut total_frame_gas = 0u64;
         let mut expiry_frames = 0;
         for (i, frame) in self.frames.iter().enumerate() {
-            if frame.mode > mode::SENDER || frame.flags >= 8 {
+            // ponytail: EIP-8288's DEP_VERIFY mode is accepted whenever frame
+            // transactions are; add a separate activation bit if a profile ever
+            // needs EIP-8141 without EIP-8288.
+            if !matches!(frame.mode, mode::DEFAULT | mode::VERIFY | mode::SENDER | mode::DEP_VERIFY)
+                || frame.flags >= 8
+            {
                 return Err(FrameTxError::ModeOrFlags { index: i });
             }
             if frame.mode != mode::SENDER && !frame.value.is_zero() {
@@ -936,6 +1081,10 @@ impl TxFrame {
                 if self.frames.get(i + 1).is_none_or(|next| next.mode == mode::VERIFY) {
                     return Err(FrameTxError::AtomicBatchTerminator { index: i });
                 }
+            }
+
+            if frame.is_dep_verify() && !self.dep_verify_frame_is_valid(i) {
+                return Err(FrameTxError::MalformedDependencyFrame { index: i });
             }
 
             // A frame belongs to a batch when it or its predecessor carries the
@@ -977,6 +1126,26 @@ impl TxFrame {
             return Err(FrameTxError::GasCapExceeded);
         }
         Ok(())
+    }
+
+    /// EIP-8288 static constraints on the dependency verification frame at
+    /// `index`.
+    fn dep_verify_frame_is_valid(&self, index: usize) -> bool {
+        let frame = &self.frames[index];
+        let count = frame.data.len() / dep::TRIPLE_LENGTH;
+        frame.data.len() % dep::TRIPLE_LENGTH == 0
+            && (1..=dep::MAX_DEPENDENCIES_PER_FRAME).contains(&count)
+            // leanSPHINCS is the only scheme currently valid; leanSTARK is reserved.
+            && frame.data.chunks_exact(dep::TRIPLE_LENGTH).all(|chunk| {
+                chunk[..31].iter().all(|b| *b == 0) && chunk[31] == dep::LEANSPHINCS_SCHEME
+            })
+            && frame.target.is_none()
+            && frame.value.is_zero()
+            && frame.flags == 0
+            // Not an atomic batch terminator either.
+            && (index == 0 || self.frames[index - 1].flags & flags::ATOMIC_BATCH == 0)
+            && frame.gas_limit == count as u64 * dep::LEANSPHINCS_VERIFICATION_GAS
+            && frame.state_gas_limit == 0
     }
 
     /// Validates every signature entry against the canonical signature hash.
@@ -1090,21 +1259,21 @@ pub enum FrameTxError {
     /// `maxPriorityFeePerGas` cannot be represented by Alloy/REVM's fee API.
     #[error("maxPriorityFeePerGas exceeds u128::MAX")]
     MaxPriorityFeePerGasOverflow,
-    /// `maxFeePerGas` cannot be represented by Alloy/REVM's fee API.
-    #[error("maxFeePerGas exceeds u128::MAX")]
-    MaxFeePerGasOverflow,
-    /// `maxFeePerBlobGas` cannot be represented by Alloy/REVM's fee API.
-    #[error("maxFeePerBlobGas exceeds u128::MAX")]
-    MaxFeePerBlobGasOverflow,
-    /// The priority fee exceeds the total gas fee cap.
-    #[error("maxPriorityFeePerGas exceeds maxFeePerGas")]
-    PriorityFeeAboveMaxFee,
+    /// `maxFee` exceeds the toolkit's local `u128` fee profile.
+    #[error("maxFee exceeds u128::MAX")]
+    MaxFeeOverflow,
     /// A blob versioned hash uses an unknown version byte.
     #[error("blob {0} has invalid hash version")]
     BlobHashVersion(usize),
-    /// A non-zero blob fee with no blobs attached.
-    #[error("non-zero blob fee with no blob hashes")]
-    BlobFeeWithoutBlobs,
+    /// A baseline nonce of `2**64 - 1`, which can never be incremented.
+    #[error("nonce must be below 2**64 - 1")]
+    NonceOverflow,
+    /// An EIP-8288 dependency verification frame broke a static constraint.
+    #[error("malformed dependency verification frame {index}")]
+    MalformedDependencyFrame {
+        /// Index of the offending frame.
+        index: usize,
+    },
     /// A signer field that is neither empty nor a 20-byte address.
     #[error("invalid signer length: {0}")]
     SignerLength(usize),
@@ -1169,15 +1338,12 @@ pub enum FrameTxError {
     #[error("recent-root verifier requires 1..=16 tuples, got {0}")]
     RecentRootTupleCount(usize),
 
-    /// `nonce_keys` is empty or longer than `MAX_NONCE_KEYS`.
+    /// `nonce_keys` is longer than `MAX_NONCE_KEYS`.
     #[error("invalid number of nonce keys: {0}")]
     NonceKeyCount(usize),
     /// `nonce_keys` is not strictly increasing.
     #[error("nonce keys must be strictly increasing")]
     NonceKeysNotIncreasing,
-    /// Key `0` may only appear as the sole key.
-    #[error("nonce key 0 must be the only key")]
-    ZeroNonceKeyNotAlone,
     /// `nonce_seq == MAX_NONCE_SEQ` is the exhausted state.
     #[error("nonce_seq is exhausted")]
     NonceSeqExhausted,
@@ -1264,30 +1430,37 @@ impl Transaction for TxFrame {
         None
     }
 
+    /// The per-gas equivalent of the `max_fee` budget, `max_fee / max_gas`.
+    ///
+    /// A frame transaction has no per-gas cap; generic fee code uses this only
+    /// for ordering and coarse base-fee checks. Exact eligibility is
+    /// [`TxFrame::fee_budget`].
     fn max_fee_per_gas(&self) -> u128 {
-        saturating_fee_u128(self.max_fee_per_gas)
+        saturating_fee_u128(self.max_fee / U256::from(self.max_gas().max(1)))
     }
 
     fn max_priority_fee_per_gas(&self) -> Option<u128> {
         Some(saturating_fee_u128(self.max_priority_fee_per_gas))
     }
 
+    /// Blob gas is paid from the `max_fee` budget; there is no per-blob-gas cap.
     fn max_fee_per_blob_gas(&self) -> Option<u128> {
-        Some(saturating_fee_u128(self.max_fee_per_blob_gas))
+        None
     }
 
     fn priority_fee_or_price(&self) -> u128 {
         saturating_fee_u128(self.max_priority_fee_per_gas)
     }
 
+    /// The `GASPRICE` value at `base_fee`.
+    ///
+    /// ponytail: this trait has no blob base fee, so blobs are priced at zero
+    /// here and a blob transaction's tip can be overstated. Anvil settles from
+    /// [`TxFrame::fee_budget`] with the real blob base fee.
     fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
-        let max_fee = self.max_fee_per_gas();
-        let Some(base_fee) = base_fee.map(u128::from) else { return max_fee };
-        base_fee.saturating_add(
-            self.max_priority_fee_per_gas()
-                .unwrap_or_default()
-                .min(max_fee.saturating_sub(base_fee)),
-        )
+        let Some(base_fee) = base_fee else { return self.max_fee_per_gas() };
+        self.fee_budget(base_fee, 0)
+            .map_or_else(|| self.max_fee_per_gas(), |budget| saturating_fee_u128(budget.gas_price))
     }
 
     fn is_dynamic_fee(&self) -> bool {
@@ -1364,8 +1537,7 @@ mod tests {
                 signature: Bytes::from(vec![0xAB; 65]),
             }],
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
-            max_fee_per_gas: U256::from(2_000_000_000u64),
-            max_fee_per_blob_gas: U256::ZERO,
+            max_fee: U256::from(1_000_000_000_000_000u64),
             blob_versioned_hashes: vec![],
             ..Default::default()
         }
@@ -1378,11 +1550,11 @@ mod tests {
     /// cross-check once the reference adopts the new wire format. If the RLP
     /// field order, the null-target encoding or the sig-hash eliding drifts,
     /// this test breaks.
-    const REFERENCE_RAW: &str = "06f8a4827a6907941111111111111111111111111111111111111111f3ce010380c482c35080808401020003e30280942222222222222222222222222222222222222222c782520883030d408203e880f848f846018080b841abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababcb843b9aca00847735940080c0";
+    const REFERENCE_RAW: &str = "06f8a6827a6907941111111111111111111111111111111111111111f3ce010380c482c35080808401020003e30280942222222222222222222222222222222222222222c782520883030d408203e880f848f846018080b841abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababcd87038d7ea4c68000843b9aca00c0";
     const REFERENCE_TX_HASH: &str =
-        "0x274786f735c1d5f8cf673a4865d25e5c83aa72805d1668d65b48f89e5a221ff4";
+        "0xf6b9fd7c5c3346c560d4d86ad2c9523fbc142e21af30c4eea11ea388c266c44f";
     const REFERENCE_SIG_HASH: &str =
-        "0x23d97c249576b62ed4d31a1e331af99cea9fcc6910ed9c1dd2b57d03cd6bb9ed";
+        "0x797833ff65532b7d211f08b2c9e7a8b25c95c32c28c433469985381a111a13ad";
 
     #[test]
     fn encoding_matches_the_pinned_vector() {
@@ -1408,12 +1580,11 @@ mod tests {
     /// (`0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80`)
     /// over the canonical signature hash of `signed_sample()`. Encoded
     /// `v || r || s` with `v` the recovery id.
-    const SIGNED_SIGNATURE: &str = "0106834df11a4f16c17824695a77de51ae3d12f2a6946f1c056be75d1b6228259a28420899b8e8b16652ee694b4a6fd6551717c456a7d51fa348abb2cdf8c8f399";
-    const SIGNED_RAW: &str = "06f87c827a698094f39fd6e51aad88f6f4ce6ab8827279cfffb92266cbca010380c482c350808080f848f846018080b8410106834df11a4f16c17824695a77de51ae3d12f2a694\
-6f1c056be75d1b6228259a28420899b8e8b16652ee694b4a6fd6551717c456a7d51fa348abb2cdf8c8f399cb843b9aca00847735940080c0";
+    const SIGNED_SIGNATURE: &str = "0070919c56324c176948ea60def9baa155ba38dda2c8c999308636050d610a692c64e155a671e61ae15558c18d5452af12c43b28541a9397818a99f890dc34c585";
+    const SIGNED_RAW: &str = "06f87e827a698094f39fd6e51aad88f6f4ce6ab8827279cfffb92266cbca010380c482c350808080f848f846018080b8410070919c56324c176948ea60def9baa155ba38dda2c8c999308636050d610a692c64e155a671e61ae15558c18d5452af12c43b28541a9397818a99f890dc34c585cd87038d7ea4c68000843b9aca00c0";
     const SIGNED_SENDER: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
     const SIGNED_SIG_HASH: &str =
-        "0x10db3f07e098246cdf4056883c5a2754d90dff087c410b2bbc3af2a75891c7d9";
+        "0x382aa586e0466231f5c725c8c245006757d256b0b8327521e7e6704313e3c4f5";
 
     /// [`sample`] in the keyed-nonce layout with two non-zero keys and one reference.
     fn keyed_sample() -> TxFrame {
@@ -1425,7 +1596,7 @@ mod tests {
     }
 
     /// Byte-exact current EIP-8250 envelope from `tools/frametx_keyed_vector.py`.
-    const KEYED_RAW: &str = "06f8c7827a69e201a0800000000000000000000000000000000000000000000000000000000000000007941111111111111111111111111111111111111111f3ce010380c482c35080808401020003e30280942222222222222222222222222222222222222222c782520883030d408203e880f848f846018080b841abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababcb843b9aca00847735940080c0";
+    const KEYED_RAW: &str = "06f8c9827a69e201a0800000000000000000000000000000000000000000000000000000000000000007941111111111111111111111111111111111111111f3ce010380c482c35080808401020003e30280942222222222222222222222222222222222222222c782520883030d408203e880f848f846018080b841abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababcd87038d7ea4c68000843b9aca00c0";
 
     #[test]
     fn rejects_legacy_flat_fee_root_envelope() {
@@ -1458,17 +1629,14 @@ mod tests {
     }
 
     #[test]
-    fn keyed_baseline_key_set_encodes_as_a_one_element_list() {
-        // An empty `nonce_keys` is the alias `[0]`; it must not encode as an
-        // empty list, which the decoder rejects.
+    fn keyed_empty_key_set_encodes_as_an_empty_list_and_is_legacy() {
         let tx = TxFrame { envelope: FrameEnvelope::Keyed, ..sample() };
-        let mut encoded = Vec::new();
-        tx.encode_2718(&mut encoded);
+        let encoded = tx.encoded_2718();
         let decoded = TxFrame::decode_2718_exact(&encoded).unwrap();
-        assert_eq!(decoded.nonce_keys, vec![U256::ZERO]);
+        assert_eq!(decoded, tx);
+        assert!(decoded.nonce_keys.is_empty());
         assert!(!decoded.uses_keyed_nonces());
-        assert_eq!(decoded.wire_nonce_keys(), tx.wire_nonce_keys());
-        assert_eq!(decoded.hash_slow(), tx.hash_slow());
+        assert_eq!(decoded.envelope, FrameEnvelope::Keyed);
         assert!(decoded.validate().is_ok());
     }
 
@@ -1481,14 +1649,22 @@ mod tests {
         assert_eq!(tx.validate(), Err(FrameTxError::NonceKeysNotIncreasing));
         tx.nonce_keys = vec![U256::from(1u64), U256::from(1u64)];
         assert_eq!(tx.validate(), Err(FrameTxError::NonceKeysNotIncreasing));
+        // Key 0 is an ordinary key.
         tx.nonce_keys = vec![U256::ZERO, U256::from(1u64)];
-        assert_eq!(tx.validate(), Err(FrameTxError::ZeroNonceKeyNotAlone));
+        assert!(tx.validate().is_ok());
         tx.nonce_keys = (1..=17u64).map(U256::from).collect();
         assert_eq!(tx.validate(), Err(FrameTxError::NonceKeyCount(17)));
+        // `nonce_seq == MAX` marks a single-use key set, which needs keys.
         tx.nonce_keys = vec![U256::from(1u64)];
         tx.nonce = u64::MAX;
+        assert!(tx.validate().is_ok());
+        assert!(tx.is_single_use());
+        tx.nonce_keys = vec![];
         assert_eq!(tx.validate(), Err(FrameTxError::NonceSeqExhausted));
         tx.nonce = 0;
+        // The baseline layout reserves `nonce == MAX`.
+        let exhausted = TxFrame { nonce: u64::MAX, ..sample() };
+        assert_eq!(exhausted.validate(), Err(FrameTxError::NonceOverflow));
         // The baseline layout cannot carry keyed nonces.
         let keyed = TxFrame { nonce_keys: vec![U256::from(1u64)], ..sample() };
         assert_eq!(keyed.validate(), Err(FrameTxError::KeyedNoncesOnBaselineEnvelope));
@@ -1503,10 +1679,8 @@ mod tests {
         let chain_length = payload.len() - tail.len();
         Vec::<U256>::decode(&mut tail).unwrap();
         for keys in [
-            vec![],
             vec![U256::from(2u64), U256::from(1u64)],
             vec![U256::from(1u64), U256::from(1u64)],
-            vec![U256::ZERO, U256::from(1u64)],
             (1..=17u64).map(U256::from).collect(),
         ] {
             let mut body = payload[..chain_length].to_vec();
@@ -1522,16 +1696,25 @@ mod tests {
     #[test]
     fn keyed_envelope_fields_are_priced_as_data() {
         let baseline = sample();
-        let keyed = TxFrame { envelope: FrameEnvelope::Keyed, ..sample() };
-        // `rlp([0]) || rlp(7)` = c1 80 07: three non-zero bytes.
+        let legacy = TxFrame { envelope: FrameEnvelope::Keyed, ..sample() };
+        // `rlp([]) || rlp(7)` = c0 07: two non-zero bytes, no key access.
         assert_eq!(
-            keyed.calldata_tokens().unwrap(),
-            baseline.calldata_tokens().unwrap() + 3 * gas::TOKEN_PER_NON_ZERO_BYTE
+            legacy.calldata_tokens().unwrap(),
+            baseline.calldata_tokens().unwrap() + 2 * gas::TOKEN_PER_NON_ZERO_BYTE
         );
+        assert_eq!(legacy.keyed_nonce_access_cost(), Some(0));
+
+        let keyed = TxFrame { nonce_keys: vec![U256::from(1u64)], ..legacy.clone() };
+        assert_eq!(keyed.keyed_nonce_access_cost(), Some(gas::KEYED_NONCE_ACCESS_COST));
         assert_eq!(
-            keyed.calldata_floor_tokens().unwrap(),
-            baseline.calldata_floor_tokens().unwrap() + 3 * gas::TOKEN_PER_NON_ZERO_BYTE
+            keyed.intrinsic_gas().unwrap(),
+            legacy.intrinsic_gas().unwrap()
+                + gas::KEYED_NONCE_ACCESS_COST
+                + gas::TOKEN_PER_NON_ZERO_BYTE * gas::STANDARD_TOKEN_COST
         );
+        // A single-use transaction omits `nonce_seq` from priced calldata.
+        let single_use = TxFrame { nonce: u64::MAX, ..keyed.clone() };
+        assert_eq!(single_use.envelope_calldata(), alloy_rlp::encode(&keyed.nonce_keys));
     }
 
     #[test]
@@ -1612,8 +1795,7 @@ mod tests {
                     .into(),
             }],
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
-            max_fee_per_gas: U256::from(2_000_000_000u64),
-            max_fee_per_blob_gas: U256::ZERO,
+            max_fee: U256::from(1_000_000_000_000_000u64),
             blob_versioned_hashes: vec![],
             ..Default::default()
         }
@@ -1801,10 +1983,6 @@ mod tests {
         bad_msg.signatures[0].msg = Bytes::from(vec![0x11; 31]);
         assert_eq!(bad_msg.validate(), Err(FrameTxError::MsgLength(31)));
 
-        let mut blob_fee = base.clone();
-        blob_fee.max_fee_per_blob_gas = U256::from(1u8);
-        assert_eq!(blob_fee.validate(), Err(FrameTxError::BlobFeeWithoutBlobs));
-
         // Blob count is fork-dependent and is enforced by the pool against the
         // active BlobParams, not by this fork-agnostic envelope validation.
         let mut fork_dependent_blob_count = base.clone();
@@ -1825,27 +2003,16 @@ mod tests {
         assert_eq!(priority_overflow.validate(), Err(FrameTxError::MaxPriorityFeePerGasOverflow));
 
         let mut max_fee_overflow = base.clone();
-        max_fee_overflow.max_fee_per_gas = overflow;
-        assert_eq!(max_fee_overflow.validate(), Err(FrameTxError::MaxFeePerGasOverflow));
+        max_fee_overflow.max_fee = overflow;
+        assert_eq!(max_fee_overflow.validate(), Err(FrameTxError::MaxFeeOverflow));
 
-        let mut blob_fee_overflow = base.clone();
-        blob_fee_overflow.max_fee_per_blob_gas = overflow;
-        assert_eq!(blob_fee_overflow.validate(), Err(FrameTxError::MaxFeePerBlobGasOverflow));
-
-        let mut priority_above_max = base.clone();
-        priority_above_max.max_priority_fee_per_gas = U256::from(2);
-        priority_above_max.max_fee_per_gas = U256::ONE;
-        assert_eq!(priority_above_max.validate(), Err(FrameTxError::PriorityFeeAboveMaxFee));
-
+        // A tip above the budget is not invalid: it is capped by `max_fee`.
         let mut max_supported = base;
         max_supported.max_priority_fee_per_gas = U256::from(u128::MAX);
-        max_supported.max_fee_per_gas = U256::from(u128::MAX);
-        max_supported.max_fee_per_blob_gas = U256::from(u128::MAX);
-        max_supported.blob_versioned_hashes = vec![B256::repeat_byte(VERSIONED_HASH_VERSION_KZG)];
+        max_supported.max_fee = U256::from(u128::MAX);
         max_supported.validate().unwrap();
         assert_eq!(max_supported.max_priority_fee_per_gas(), Some(u128::MAX));
-        assert_eq!(max_supported.max_fee_per_gas(), u128::MAX);
-        assert_eq!(max_supported.max_fee_per_blob_gas(), Some(u128::MAX));
+        assert_eq!(max_supported.max_fee_per_blob_gas(), None);
     }
 
     #[test]
@@ -1853,16 +2020,155 @@ mod tests {
         let overflow = U256::from(u128::MAX) + U256::ONE;
         let tx = TxFrame {
             max_priority_fee_per_gas: overflow,
-            max_fee_per_gas: U256::MAX,
-            max_fee_per_blob_gas: overflow,
+            max_fee: U256::MAX,
             ..Default::default()
         };
 
         assert_eq!(tx.max_priority_fee_per_gas(), Some(u128::MAX));
         assert_eq!(tx.max_fee_per_gas(), u128::MAX);
-        assert_eq!(tx.max_fee_per_blob_gas(), Some(u128::MAX));
         assert_eq!(tx.priority_fee_or_price(), u128::MAX);
         assert_eq!(tx.effective_gas_price(Some(u64::MAX)), u128::MAX);
+    }
+
+    #[test]
+    fn fee_budget_and_settlement_follow_the_spec() {
+        let max_gas = sample().max_gas();
+        let base_fee = 10u64;
+        let required = U256::from(max_gas * base_fee);
+        let budget_of = |max_fee: U256, prio: u64| {
+            TxFrame { max_fee, max_priority_fee_per_gas: U256::from(prio), ..sample() }
+                .fee_budget(base_fee, 0)
+        };
+
+        // `max_fee < required_max_fee` is invalid.
+        assert_eq!(budget_of(required - U256::ONE, 0), None);
+
+        // Headroom smaller than `prio * max_gas` caps the tip.
+        let headroom = U256::from(max_gas / 2 + 3);
+        let capped = budget_of(required + headroom, 1).unwrap();
+        assert_eq!(capped.required_max_fee, required);
+        assert_eq!(capped.max_priority_fee, headroom);
+        assert_eq!(capped.max_cost, required + headroom);
+        assert_eq!(capped.gas_price, U256::from(base_fee) + headroom / U256::from(max_gas));
+
+        // Settling at half the gas: base fee burned, tip at `prio * gas_used`,
+        // the rest refunded; the parts sum to `max_cost`.
+        let gas_used = max_gas / 2;
+        let settled = capped.settle(gas_used);
+        assert_eq!(settled.base_fee_paid, U256::from(gas_used * base_fee));
+        assert_eq!(settled.priority_fee_paid, U256::from(gas_used));
+        assert_eq!(
+            settled.base_fee_paid + settled.priority_fee_paid + settled.payer_refund,
+            capped.max_cost
+        );
+
+        // At full use the tip is the capped budget, not `prio * max_gas`.
+        let full = capped.settle(max_gas);
+        assert_eq!(full.priority_fee_paid, headroom);
+        assert_eq!(full.payer_refund, U256::ZERO);
+
+        // Blob fees are part of the required budget and are burned.
+        let blobs = TxFrame {
+            max_fee: U256::MAX >> 130,
+            blob_versioned_hashes: vec![B256::repeat_byte(VERSIONED_HASH_VERSION_KZG)],
+            ..sample()
+        };
+        let budget = blobs.fee_budget(base_fee, 7).unwrap();
+        assert_eq!(budget.blob_fee, U256::from(DATA_GAS_PER_BLOB * 7));
+        assert_eq!(budget.settle(0).base_fee_paid, budget.blob_fee);
+    }
+
+    /// One EIP-8288 dependency triple.
+    fn triple(scheme: u8, data_hash: B256, vk: u8) -> Vec<u8> {
+        let mut out = vec![0u8; 31];
+        out.push(scheme);
+        out.extend_from_slice(data_hash.as_slice());
+        out.extend_from_slice(&[vk; 32]);
+        out
+    }
+
+    /// `sample()` with a leading DEP_VERIFY frame over `triples`.
+    fn with_dependencies(triples: &[Vec<u8>]) -> TxFrame {
+        let mut tx = sample();
+        tx.frames.insert(
+            0,
+            Frame {
+                mode: mode::DEP_VERIFY,
+                gas_limit: triples.len() as u64 * dep::LEANSPHINCS_VERIFICATION_GAS,
+                data: triples.concat().into(),
+                ..Default::default()
+            },
+        );
+        tx
+    }
+
+    #[test]
+    fn dependency_frames_follow_the_static_rules() {
+        let a = triple(dep::LEANSPHINCS_SCHEME, B256::repeat_byte(0xaa), 1);
+        let tx = with_dependencies(&[a.clone(), a.clone()]);
+        tx.validate().unwrap();
+        let malformed = Err(FrameTxError::MalformedDependencyFrame { index: 0 });
+
+        let mutate = |f: &dyn Fn(&mut TxFrame)| {
+            let mut tx = tx.clone();
+            f(&mut tx);
+            tx.validate()
+        };
+        assert_eq!(mutate(&|tx| tx.frames[0].gas_limit += 1), malformed);
+        assert_eq!(mutate(&|tx| tx.frames[0].state_gas_limit = 1), malformed);
+        assert_eq!(mutate(&|tx| tx.frames[0].target = Some(Address::ZERO)), malformed);
+        assert_eq!(
+            mutate(&|tx| tx.frames[0].value = U256::ONE),
+            Err(FrameTxError::ValueOnNonSenderFrame { index: 0 })
+        );
+        assert_eq!(mutate(&|tx| tx.frames[0].data = Bytes::from(vec![0; 95])), malformed);
+        assert_eq!(
+            mutate(&|tx| {
+                tx.frames[0].data = Bytes::new();
+                tx.frames[0].gas_limit = 0;
+            }),
+            malformed
+        );
+        // leanSTARK is reserved, and the scheme word must be left-padded.
+        let stark = triple(dep::LEANSTARK_SCHEME, B256::ZERO, 1);
+        assert_eq!(with_dependencies(&[stark]).validate(), malformed);
+        let mut dirty = a.clone();
+        dirty[0] = 1;
+        assert_eq!(with_dependencies(&[dirty]).validate(), malformed);
+        // At most 256 triples per frame.
+        let many = vec![a.clone(); dep::MAX_DEPENDENCIES_PER_FRAME + 1];
+        assert_eq!(with_dependencies(&many).validate(), malformed);
+    }
+
+    #[test]
+    fn dependencies_dedup_sort_and_bind_zero_hashes_to_the_sig_hash() {
+        let late = triple(dep::LEANSPHINCS_SCHEME, B256::repeat_byte(0xbb), 1);
+        let early = triple(dep::LEANSPHINCS_SCHEME, B256::repeat_byte(0x01), 1);
+        let own = triple(dep::LEANSPHINCS_SCHEME, B256::ZERO, 2);
+        let tx = with_dependencies(&[late.clone(), early, late, own]);
+
+        let deps = tx.dependencies();
+        assert_eq!(deps.len(), 3);
+        assert!(deps.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(deps.iter().any(|d| d.data_hash == tx.signature_hash()));
+        assert!(deps.iter().all(|d| !d.data_hash.is_zero()));
+
+        // Proof gas counts duplicates and lands in both the intrinsic and the floor.
+        let proof_gas = 4 * dep::LEANSTARK_VERIFICATION_GAS;
+        assert_eq!(tx.dependency_proof_gas(), Some(proof_gas));
+        let mut plain = tx.clone();
+        plain.frames.remove(0);
+        let (_, floor, _) = tx.gas_limits().unwrap();
+        let (_, plain_floor, _) = plain.gas_limits().unwrap();
+        assert_eq!(
+            floor,
+            plain_floor
+                + proof_gas
+                + gas::PER_FRAME_COST
+                + tx.frames[0].data.len() as u64
+                    * gas::TOKEN_PER_NON_ZERO_BYTE
+                    * gas::COST_FLOOR_PER_TOKEN
+        );
     }
 
     #[test]
@@ -1925,6 +2231,10 @@ mod tests {
         assert_eq!(tx.signature_hash(), mutated.signature_hash());
         // The transaction hash, which does not elide, must move.
         assert_ne!(tx.hash_slow(), mutated.hash_slow());
+        // The length is committed, so a resized signature moves the hash.
+        let mut resized = tx.clone();
+        resized.signatures[0].signature = Bytes::from(vec![0xAB; 64]);
+        assert_ne!(tx.signature_hash(), resized.signature_hash());
 
         // With an explicit msg the raw bytes are committed to.
         let mut explicit = tx.clone();
@@ -2006,13 +2316,14 @@ mod tests {
         let zero = transaction(0);
         let nonzero = transaction(0xff);
 
-        assert_eq!(zero.calldata_tokens(), Some(4));
+        // Signature bytes elided from the sig hash price as non-zero.
+        assert_eq!(zero.calldata_tokens(), Some(2 + 8));
         assert_eq!(nonzero.calldata_tokens(), Some(16));
         assert_eq!(zero.calldata_floor_tokens(), Some(16));
         assert_eq!(nonzero.calldata_floor_tokens(), Some(16));
 
         let base = gas::INTRINSIC_COST + gas::PER_FRAME_COST + gas::SIGNATURE_ARBITRARY;
-        assert_eq!(zero.intrinsic_gas(), Some(base + 4 * gas::STANDARD_TOKEN_COST));
+        assert_eq!(zero.intrinsic_gas(), Some(base + 10 * gas::STANDARD_TOKEN_COST));
         assert_eq!(nonzero.intrinsic_gas(), Some(base + 16 * gas::STANDARD_TOKEN_COST));
         assert_eq!(zero.gas_limits().unwrap().1, base + 16 * gas::COST_FLOOR_PER_TOKEN);
         assert_eq!(zero.gas_limits().unwrap().1, nonzero.gas_limits().unwrap().1);

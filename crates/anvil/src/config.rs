@@ -165,6 +165,8 @@ pub struct NodeConfig {
     /// Enables experimental EIP-8151 account-code restricted ECRecover on the canonical Ethereum
     /// execution profile.
     pub enable_eip8151: bool,
+    /// Enables experimental EIP-8298 `SETCODEFROM` on the canonical Ethereum execution profile.
+    pub enable_eip8298: bool,
     /// Enables the experimental EIP-8141 Frame transaction profile.
     pub enable_frame_transactions: bool,
     /// Default gas price for all txs
@@ -565,6 +567,7 @@ impl Default for NodeConfig {
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
             enable_eip8151: false,
+            enable_eip8298: false,
             enable_frame_transactions: false,
             gas_price: None,
             hardfork: None,
@@ -814,15 +817,25 @@ impl NodeConfig {
         self
     }
 
-    /// Rejects EIP-8151 outside the canonical Ethereum execution profile.
+    /// Enables experimental EIP-8298 `SETCODEFROM`.
+    #[must_use]
+    pub const fn enable_eip8298(mut self, enabled: bool) -> Self {
+        self.enable_eip8298 = enabled;
+        self
+    }
+
+    /// Rejects EIP-8151 and EIP-8298 outside the canonical Ethereum execution profile.
     pub(crate) fn validate_eip8151_profile(&self) -> eyre::Result<()> {
         let ethereum_profile =
             self.networks.execution_network().is_ethereum() && !self.networks.is_celo();
-        if self.enable_eip8151 && !ethereum_profile {
-            eyre::bail!(
-                "EIP-8151 is only supported by the canonical Ethereum execution profile; active profile is `{}`",
-                self.networks.execution_profile_name()
-            );
+        for (enabled, eip) in [(self.enable_eip8151, "EIP-8151"), (self.enable_eip8298, "EIP-8298")]
+        {
+            if enabled && !ethereum_profile {
+                eyre::bail!(
+                    "{eip} is only supported by the canonical Ethereum execution profile; active profile is `{}`",
+                    self.networks.execution_profile_name()
+                );
+            }
         }
         Ok(())
     }
@@ -1408,6 +1421,7 @@ impl NodeConfig {
         // profile. Enable Ethereum-only experimental EIPs after that profile is final.
         self.validate_eip8151_profile()?;
         evm_env.cfg_env.enable_eip8151 = self.enable_eip8151;
+        evm_env.cfg_env.enable_eip8298 = self.enable_eip8298;
 
         // if provided use all settings of `genesis.json`
         if let Some(ref genesis) = self.genesis {

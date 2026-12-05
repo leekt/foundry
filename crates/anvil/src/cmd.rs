@@ -288,6 +288,7 @@ impl NodeArgs {
             .disable_block_gas_limit(self.evm.disable_block_gas_limit)
             .enable_tx_gas_limit(self.evm.enable_tx_gas_limit)
             .enable_eip8151(self.evm.enable_eip8151)
+            .enable_eip8298(self.evm.enable_eip8298)
             .with_gas_price(self.evm.gas_price)
             .with_hardfork(hardfork)
             .with_blocktime(self.block_time)
@@ -637,6 +638,12 @@ pub struct AnvilEvmArgs {
     /// Requires Prague or later and the canonical Ethereum execution profile.
     #[arg(long, help_heading = "Environment config")]
     pub enable_eip8151: bool,
+
+    /// Enable experimental EIP-8298 SETCODEFROM (opcode 0xA7).
+    ///
+    /// Requires Prague or later and the canonical Ethereum execution profile.
+    #[arg(long, help_heading = "Environment config")]
+    pub enable_eip8298: bool,
 
     /// Enable the experimental EIP-8141 Frame transaction profile.
     #[arg(long, help_heading = "Environment config")]
@@ -1303,6 +1310,20 @@ mod tests {
         assert!(args.into_node_config().unwrap().enable_eip8151);
 
         let args = NodeArgs::parse_from(["anvil", "--enable-eip8151", "--network", "tempo"]);
+        let err = args.into_node_config().unwrap_err();
+        assert!(err.to_string().contains("active profile is `tempo`"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn can_parse_enable_eip8298() {
+        let args: NodeArgs = NodeArgs::parse_from(["anvil"]);
+        assert!(!args.into_node_config().unwrap().enable_eip8298);
+
+        let args: NodeArgs = NodeArgs::parse_from(["anvil", "--enable-eip8298"]);
+        assert!(args.evm.enable_eip8298);
+        assert!(args.into_node_config().unwrap().enable_eip8298);
+
+        let args = NodeArgs::parse_from(["anvil", "--enable-eip8298", "--network", "tempo"]);
         let err = args.into_node_config().unwrap_err();
         assert!(err.to_string().contains("active profile is `tempo`"), "unexpected error: {err}");
     }

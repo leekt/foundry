@@ -118,9 +118,10 @@ fn sign_hash_into(tx: &mut TxFrame, index: usize, signer: &PrivateKeySigner, has
 
 /// Signs entry `index` over the canonical signature hash.
 ///
-/// The hash elides the raw bytes of empty-`msg` entries, so it does not move
-/// when this writes the signature back.
+/// The hash elides the raw bytes of empty-`msg` entries but commits to their
+/// length, so every unsigned entry is sized before hashing.
 fn sign_entry(tx: &mut TxFrame, index: usize, signer: &PrivateKeySigner) {
+    size_unsigned_entries(tx);
     let hash = tx.signature_hash();
     sign_hash_into(tx, index, signer, hash);
 }
@@ -140,9 +141,23 @@ fn p256_signer(key: &P256SigningKey) -> Address {
     Address::from_slice(&keccak256(&uncompressed[1..])[12..])
 }
 
+/// Gives every still-empty signature its scheme's final length, which the
+/// canonical signature hash commits to, so signing one entry never moves the
+/// hash another entry signed.
+fn size_unsigned_entries(tx: &mut TxFrame) {
+    for sig in tx.signatures.iter_mut().filter(|sig| sig.signature.is_empty()) {
+        match sig.scheme {
+            scheme::SECP256K1 => sig.signature = vec![0; 65].into(),
+            scheme::P256 => sig.signature = vec![0; 128].into(),
+            _ => {}
+        }
+    }
+}
+
 /// Signs a canonical transaction hash into the native P256 wire encoding
 /// `r || s || qx || qy` and normalizes `s` for the pinned low-s profile.
 fn sign_p256_entry(tx: &mut TxFrame, index: usize, key: &P256SigningKey) {
+    size_unsigned_entries(tx);
     let signature: P256Signature = key.sign_prehash(tx.signature_hash().as_slice()).unwrap();
     let signature = signature.normalize_s().unwrap_or(signature);
     let public_key = key.verifying_key().to_encoded_point(false);
@@ -225,18 +240,18 @@ fn frame_tx(
         }))
         .collect();
 
-    TxFrame {
+    let mut tx = TxFrame {
         chain_id: U256::from(31337u64),
         nonce,
         sender,
         frames,
         signatures: vec![signature_entry(Bytes::new())],
         max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
-        max_fee_per_gas: U256::from(max_fee_per_gas),
-        max_fee_per_blob_gas: U256::ZERO,
-        blob_versioned_hashes: vec![],
         ..Default::default()
-    }
+    };
+    // The EIP-8141 budget is in wei; `max_fee_per_gas` sizes it for `max_gas`.
+    tx.max_fee = U256::from(max_fee_per_gas) * U256::from(tx.max_gas());
+    tx
 }
 
 /// [`frame_tx`] with a single SENDER frame carrying `value`.
@@ -397,7 +412,7 @@ async fn raw_keyed_nonces_charge_first_use_and_preserve_the_legacy_nonce() {
     assert_eq!(provider.get_transaction_count(sender).await.unwrap(), legacy_nonce);
     assert!(wrote_magic(&provider, writer).await, "failed batch left a storage change");
 
-    // The zero key aliases the actual account nonce even in the new wire layout.
+    // An empty key set selects the account nonce even in the keyed layout.
     let fees = provider.estimate_eip1559_fees().await.unwrap();
     let mut tx = frame_tx(
         sender,
@@ -407,7 +422,6 @@ async fn raw_keyed_nonces_charge_first_use_and_preserve_the_legacy_nonce() {
         fees.max_priority_fee_per_gas,
     );
     tx.envelope = FrameEnvelope::Keyed;
-    tx.nonce_keys = vec![U256::ZERO];
     sign_entry(&mut tx, 0, &wallet);
     let hash = submit_and_mine(&api, &provider, &tx).await;
     assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
@@ -432,7 +446,7 @@ async fn run_contract_approval_frame(
     .await;
     let nonce = provider.get_transaction_count(account).await.unwrap();
     let fees = provider.estimate_eip1559_fees().await.unwrap();
-    let tx = TxFrame {
+    let mut tx = TxFrame {
         chain_id: U256::from(31337u64),
         nonce,
         sender: account,
@@ -447,12 +461,10 @@ async fn run_contract_approval_frame(
         }],
         signatures: vec![],
         max_priority_fee_per_gas: U256::from(fees.max_priority_fee_per_gas),
-        max_fee_per_gas: U256::from(fees.max_fee_per_gas),
-        max_fee_per_blob_gas: U256::ZERO,
-        blob_versioned_hashes: vec![],
         ..Default::default()
     };
     let max_gas = tx.max_gas();
+    tx.max_fee = U256::from(fees.max_fee_per_gas) * U256::from(max_gas);
     let hash = submit_and_mine(&api, &provider, &tx).await;
     let mined = provider.get_transaction_receipt(hash).await.unwrap().is_some();
     let stored = provider.get_storage_at(account, U256::ZERO).await.unwrap();
@@ -1533,14 +1545,17 @@ async fn default_code_payment_only_scope_ignores_a_signature_at_another_index() 
     assert!(!written, "the SENDER frame ran despite no payer");
 }
 
+/// Submits a blob-carrying frame transaction at a zero base fee, whose whole
+/// `max_fee` budget is the blob fee, short by `shortfall` wei.
 async fn blob_frame_transaction_is_mined(
     hardfork: EthereumHardfork,
     blob_count: usize,
-    max_fee_per_blob_gas: u128,
+    shortfall: u128,
     disable_pool_balance_checks: bool,
 ) -> bool {
     let config = frame_node_config()
         .with_hardfork(Some(hardfork.into()))
+        .with_base_fee(Some(0))
         .with_disable_pool_balance_checks(disable_pool_balance_checks);
     let (api, handle) = spawn(config).await;
     let provider = http_provider(&handle.http_endpoint());
@@ -1548,16 +1563,10 @@ async fn blob_frame_transaction_is_mined(
     let sender = wallet.address();
     let writer = deploy(&provider, sender, STORAGE_WRITER_INITCODE).await;
     let nonce = provider.get_transaction_count(sender).await.unwrap();
-    let fees = provider.estimate_eip1559_fees().await.unwrap();
-    let mut tx = frame_tx(
-        sender,
-        nonce,
-        &[(writer, 0)],
-        fees.max_fee_per_gas,
-        fees.max_priority_fee_per_gas,
-    );
-    tx.max_fee_per_blob_gas = U256::from(max_fee_per_blob_gas);
+    let blob_base_fee = provider.get_blob_base_fee().await.unwrap();
+    let mut tx = frame_tx(sender, nonce, &[(writer, 0)], 0, 0);
     tx.blob_versioned_hashes = vec![B256::repeat_byte(0x01); blob_count];
+    tx.max_fee = U256::from(u128::from(tx.blob_gas()) * blob_base_fee - shortfall);
     sign_entry(&mut tx, 0, &wallet);
     tx.validate().unwrap();
     tx.validate_signatures().unwrap();
@@ -1579,30 +1588,23 @@ async fn frame_blob_count_uses_the_active_fork_limit() {
     assert!(prague_limit > cancun_limit);
 
     assert!(
-        !blob_frame_transaction_is_mined(
-            EthereumHardfork::Cancun,
-            cancun_limit + 1,
-            u128::MAX,
-            false,
-        )
-        .await
+        !blob_frame_transaction_is_mined(EthereumHardfork::Cancun, cancun_limit + 1, 0, false)
+            .await
     );
     assert!(
-        blob_frame_transaction_is_mined(
-            EthereumHardfork::Prague,
-            cancun_limit + 1,
-            u128::MAX,
-            false,
-        )
-        .await
+        blob_frame_transaction_is_mined(EthereumHardfork::Prague, cancun_limit + 1, 0, false).await
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn frame_blob_fee_cap_is_checked_by_the_pool() {
+async fn frame_blob_fee_is_part_of_the_max_fee_budget() {
     assert!(
-        !blob_frame_transaction_is_mined(EthereumHardfork::Cancun, 1, 0, false).await,
-        "a frame transaction below the block blob fee was accepted"
+        blob_frame_transaction_is_mined(EthereumHardfork::Cancun, 1, 0, false).await,
+        "a max_fee covering exactly the blob fee was rejected"
+    );
+    assert!(
+        !blob_frame_transaction_is_mined(EthereumHardfork::Cancun, 1, 1, false).await,
+        "a max_fee one wei below the blob fee was accepted"
     );
 }
 
@@ -1626,8 +1628,8 @@ async fn frame_fee_caps_remain_mandatory_when_pool_balance_checks_are_disabled()
     assert!(!wrote_magic(&provider, writer).await);
 
     assert!(
-        !blob_frame_transaction_is_mined(EthereumHardfork::Cancun, 1, 0, true).await,
-        "disabling balance checks also disabled the frame blob fee cap"
+        !blob_frame_transaction_is_mined(EthereumHardfork::Cancun, 1, 1, true).await,
+        "disabling balance checks also disabled the frame blob fee budget"
     );
 }
 
@@ -1644,8 +1646,8 @@ async fn frame_opcodes_observe_transaction_gas_price_blob_hash_and_type() {
     let blob_hash = B256::repeat_byte(0x01);
     let mut tx =
         frame_tx(sender, nonce, &[(probe, 0)], fees.max_fee_per_gas, fees.max_priority_fee_per_gas);
-    tx.max_fee_per_blob_gas = U256::from(u128::MAX);
     tx.blob_versioned_hashes = vec![blob_hash];
+    tx.max_fee = U256::from(u128::MAX);
     sign_entry(&mut tx, 0, &wallet);
     let hash = submit_and_mine(&api, &provider, &tx).await;
     let receipt = provider

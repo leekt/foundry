@@ -156,9 +156,10 @@ pub struct FrameApprovalWatcher {
     sender: Address,
     allowed_scope: u64,
     max_cost: U256,
-    /// EIP-8250 key set consumed by payment approval; `[0]` is the account nonce.
+    /// EIP-8250 key set consumed by payment approval; `[]` is the account nonce.
     nonce_keys: Vec<U256>,
-    /// EIP-8250 `nonce_seq` written as `nonce_seq + 1` to every selected key.
+    /// EIP-8250 `nonce_seq`; see
+    /// [`consumed_nonce_seq`](super::super::frame_tx::consumed_nonce_seq).
     nonce_seq: u64,
     state: ApprovalState,
     frame_checkpoints: Vec<(ApprovalState, usize, u64)>,
@@ -307,7 +308,7 @@ where
         return Ok(ApprovalApply::Applied);
     };
 
-    let keyed = !(watcher.nonce_keys.is_empty() || watcher.nonce_keys == [U256::ZERO]);
+    let keyed = super::super::frame_tx::uses_keyed_nonces(&watcher.nonce_keys);
     let mut slots = Vec::with_capacity(watcher.nonce_keys.len());
     let mut surcharge = 0u64;
     if keyed {
@@ -337,7 +338,7 @@ where
             if !ecx.journal_mut().set_frame_transaction_storage(
                 NONCE_MANAGER_ADDRESS,
                 slot,
-                U256::from(watcher.nonce_seq + 1),
+                super::super::frame_tx::consumed_nonce_seq(watcher.nonce_seq),
             )? {
                 return Ok(ApprovalApply::Rejected);
             }

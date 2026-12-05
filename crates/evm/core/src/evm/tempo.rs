@@ -91,6 +91,7 @@ impl FoundryEvmFactory for TempoEvmFactory {
         _chain_context: Self::Chain,
     ) -> Self::Evm<DB, revm::inspector::NoOpInspector> {
         evm_env.cfg_env.enable_eip8151 = false;
+        evm_env.cfg_env.enable_eip8298 = false;
         self.create_evm(db, evm_env)
     }
 
@@ -102,6 +103,7 @@ impl FoundryEvmFactory for TempoEvmFactory {
         inspector: I,
     ) -> Self::FoundryEvm<'db, I> {
         evm_env.cfg_env.enable_eip8151 = false;
+        evm_env.cfg_env.enable_eip8298 = false;
         let is_forked = db.is_forked_mode();
         let spec = *evm_env.spec_id();
         let mut tempo_evm = Self::default().create_evm_with_inspector(db, evm_env, inspector);

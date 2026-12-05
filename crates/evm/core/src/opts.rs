@@ -119,6 +119,9 @@ pub struct EvmOpts {
     /// Whether to enable experimental EIP-8151 account-code restricted ECRecover.
     pub enable_eip8151: bool,
 
+    /// Whether to enable experimental EIP-8298 `SETCODEFROM`.
+    pub enable_eip8298: bool,
+
     #[serde(flatten)]
     /// Networks with enabled features.
     pub networks: NetworkConfigs,
@@ -307,6 +310,7 @@ impl Default for EvmOpts {
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
             enable_eip8151: false,
+            enable_eip8298: false,
             networks: NetworkConfigs::default(),
             create2_deployer: DEFAULT_CREATE2_DEPLOYER,
             fork_endpoint: None,
@@ -1006,6 +1010,7 @@ impl EvmOpts {
             disable_block_gas_limit = %self.disable_block_gas_limit,
             enable_tx_gas_limit = %self.enable_tx_gas_limit,
             enable_eip8151 = %self.enable_eip8151,
+            enable_eip8298 = %self.enable_eip8298,
             configs = ?self.networks,
             "creating fork environment"
         );
@@ -1248,6 +1253,9 @@ impl EvmOpts {
         cfg.disable_eip3607 = true;
         cfg.disable_block_gas_limit = self.disable_block_gas_limit;
         cfg.enable_eip8151 = self.enable_eip8151
+            && self.networks.execution_network().is_ethereum()
+            && !self.networks.is_celo();
+        cfg.enable_eip8298 = self.enable_eip8298
             && self.networks.execution_network().is_ethereum()
             && !self.networks.is_celo();
         cfg.disable_nonce_check = true;
@@ -1602,6 +1610,19 @@ mod tests {
         for networks in [NetworkConfigs::with_tempo(), NetworkConfigs::with_celo()] {
             let opts = EvmOpts { enable_eip8151: true, networks, ..Default::default() };
             assert!(!opts.cfg_env::<SpecId>(1).enable_eip8151);
+        }
+    }
+
+    #[test]
+    fn eip8298_is_default_off_and_limited_to_the_ethereum_profile() {
+        assert!(!EvmOpts::default().cfg_env::<SpecId>(1).enable_eip8298);
+
+        let enabled = EvmOpts { enable_eip8298: true, ..Default::default() };
+        assert!(enabled.cfg_env::<SpecId>(1).enable_eip8298);
+
+        for networks in [NetworkConfigs::with_tempo(), NetworkConfigs::with_celo()] {
+            let opts = EvmOpts { enable_eip8298: true, networks, ..Default::default() };
+            assert!(!opts.cfg_env::<SpecId>(1).enable_eip8298);
         }
     }
 

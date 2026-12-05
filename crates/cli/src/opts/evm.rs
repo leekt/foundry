@@ -281,6 +281,13 @@ pub struct EnvArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub enable_eip8151: bool,
+
+    /// Enable experimental EIP-8298 `SETCODEFROM` (opcode `0xA7`).
+    ///
+    /// Requires the canonical Ethereum execution profile.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub enable_eip8298: bool,
 }
 
 /// We have to serialize chain IDs and not names because when extracting an EVM `Env`, it expects

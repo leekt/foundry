@@ -563,6 +563,9 @@ pub struct Config {
     /// Whether to enable experimental EIP-8151 account-code restricted ECRecover.
     pub enable_eip8151: bool,
 
+    /// Whether to enable experimental EIP-8298 `SETCODEFROM`.
+    pub enable_eip8298: bool,
+
     /// Deprecated address-label alias; use [`TracingConfig::labels`].
     #[serde(default, skip_serializing_if = "AddressHashMap::is_empty")]
     pub labels: AddressHashMap<String>,
@@ -2992,6 +2995,7 @@ impl Default for Config {
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
             enable_eip8151: false,
+            enable_eip8298: false,
             memory_limit: 1 << 27, // 2**27 = 128MiB = 134_217_728 bytes
             eth_rpc_url: None,
             eth_rpc_accept_invalid_certs: false,

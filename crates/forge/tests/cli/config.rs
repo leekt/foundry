@@ -112,6 +112,7 @@ isolate = true
 disable_block_gas_limit = false
 enable_tx_gas_limit = false
 enable_eip8151 = false
+enable_eip8298 = false
 unchecked_cheatcode_artifacts = false
 create2_library_salt = "0x0000000000000000000000000000000000000000000000000000000000000000"
 create2_deployer = "0x4e59b44847b379578588920ca78fbf26c0b4956c"
@@ -435,6 +436,7 @@ forgetest!(can_extract_config_values, |prj, cmd| {
         disable_block_gas_limit: false,
         enable_tx_gas_limit: false,
         enable_eip8151: false,
+        enable_eip8298: false,
         memory_limit: 1 << 27,
         eth_rpc_url: Some("localhost".to_string()),
         eth_rpc_accept_invalid_certs: false,
@@ -2377,6 +2379,7 @@ forgetest_init!(test_default_config, |prj, cmd| {
   "disable_block_gas_limit": false,
   "enable_tx_gas_limit": false,
   "enable_eip8151": false,
+  "enable_eip8298": false,
   "unchecked_cheatcode_artifacts": false,
   "create2_library_salt": "0x0000000000000000000000000000000000000000000000000000000000000000",
   "create2_deployer": "0x4e59b44847b379578588920ca78fbf26c0b4956c",

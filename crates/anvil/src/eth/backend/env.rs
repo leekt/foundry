@@ -95,8 +95,8 @@ impl CfgEnv {
     /// Returns the effective initcode size limit.
     pub fn max_initcode_size(&self) -> usize {
         self.limit_contract_initcode_size.unwrap_or_else(|| {
-            if self.limit_contract_code_size.is_some() {
-                2 * self.max_code_size()
+            if let Some(limit) = self.limit_contract_code_size {
+                limit.saturating_mul(2)
             } else {
                 evm2::Version::new(self.spec).max_initcode_size
             }

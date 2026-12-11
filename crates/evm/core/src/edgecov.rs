@@ -317,14 +317,19 @@ mod tests {
         assert_eq!(probe_id(U256::MAX), None);
     }
 
-    /// Asserts that `F`'s opcode table is its network's default table plus the probes.
-    fn assert_adds_only_probes<F: FoundryEvmFactory>() {
+    /// Checks every table entry against the network instructions and coverage probes.
+    fn assert_opcode_table<F: FoundryEvmFactory>(additional: &[(u8, u16)]) {
         let spec = SpecOf::<F>::default();
         let version = F::default().version(spec, 1);
         let ours = F::default().execution_config(spec, version).opcode_view();
         let default =
             ExecutionConfig::<F::Types>::for_spec_and_version(spec, version).opcode_view();
         for opcode in 0..=u8::MAX {
+            if let Some(&(_, gas)) = additional.iter().find(|(op, _)| *op == opcode) {
+                assert_eq!(ours.change(opcode), OpcodeChange::Instruction, "opcode {opcode:#04x}");
+                assert_eq!(ours.static_gas(opcode), gas, "opcode {opcode:#04x}");
+                continue;
+            }
             let expected = match opcode {
                 EDGECOV | CMPLOG => OpcodeChange::Instruction,
                 _ => default.change(opcode),
@@ -335,12 +340,27 @@ mod tests {
     }
 
     #[test]
-    fn networks_add_only_probes_to_their_opcode_tables() {
-        assert_adds_only_probes::<EthEvmFactory>();
-        assert_adds_only_probes::<TempoEvmFactory>();
+    fn networks_preserve_their_opcode_tables_with_probes() {
+        let frame = [
+            (0xaa, 0),
+            (0xb0, 2),
+            (0xb1, 3),
+            (0xb2, 3),
+            (0xb3, 2),
+            (0xb4, 2),
+            (0xb5, 3),
+            (0xb6, 100),
+            (0xb7, 3),
+        ];
+        assert_opcode_table::<EthEvmFactory>(if SpecId::default() < SpecId::AMSTERDAM {
+            &frame
+        } else {
+            &[]
+        });
+        assert_opcode_table::<TempoEvmFactory>(&[]);
         #[cfg(feature = "optimism")]
-        assert_adds_only_probes::<op_evm2::OpEvmFactory>();
+        assert_opcode_table::<op_evm2::OpEvmFactory>(&[]);
         #[cfg(feature = "base")]
-        assert_adds_only_probes::<base_evm2::BaseEvmFactory>();
+        assert_opcode_table::<base_evm2::BaseEvmFactory>(&[]);
     }
 }

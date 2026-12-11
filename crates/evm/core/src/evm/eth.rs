@@ -35,7 +35,7 @@ const BSC_TESTNET_HABER_TIMESTAMP: u64 = 1_716_962_820;
 const BSC_MAINNET_OSAKA_TIMESTAMP: u64 = 1_777_343_400;
 const BSC_TESTNET_OSAKA_TIMESTAMP: u64 = 1_774_319_400;
 
-/// Ethereum evm2 factory over evm2's stock type family.
+/// Ethereum evm2 factory with native frame transaction support.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EthEvmFactory {
     /// Whether Celo's transfer precompile is installed.

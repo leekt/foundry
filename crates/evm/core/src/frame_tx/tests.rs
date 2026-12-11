@@ -18,9 +18,13 @@ fn test_evm(
         );
     }
     let spec = SpecId::OSAKA;
-    let block = evm2::env::BlockEnvExt { gas_limit: U256::from(30_000_000), ..Default::default() };
+    let block = evm2::env::BlockEnvExt {
+        gas_limit: U256::from(30_000_000),
+        ext: EthereumOptions { eip8298: true, ..Default::default() },
+        ..Default::default()
+    };
     Evm::new_with_execution_config_and_ext(
-        execution_config::<false>(spec, Version::new(spec)),
+        execution_config::<true>(spec, Version::new(spec)),
         spec,
         block,
         registry(spec),
@@ -38,6 +42,7 @@ fn execute(evm: &mut Evm<'_, EthEvmTypes>, tx: &TxFrame) -> FrameOutcome {
 fn frame_statuses(outcome: &FrameOutcome) -> Vec<u8> {
     outcome.receipts.iter().map(|r| r.status).collect()
 }
+
 fn approver_code(scope: u8, mutate: bool) -> Bytecode {
     let mut code = Vec::new();
     if mutate {
@@ -511,4 +516,36 @@ fn sender_frame_executes_after_payment_moves_nonce_to_max() {
     assert_eq!(frame_statuses(&outcome), [STATUS_SUCCESS, STATUS_SUCCESS]);
     assert_eq!(evm.state_mut().account_info_untracked(&sender).unwrap().unwrap().nonce, u64::MAX);
     assert_eq!(evm.state_mut().storage_slot_untracked(&writer, &U256::ZERO).unwrap(), U256::ONE);
+}
+
+#[test]
+fn later_frames_execute_code_adopted_by_a_successful_frame() {
+    let sender = Address::repeat_byte(0x11);
+    let adopter = Address::repeat_byte(0x22);
+    let template = Address::repeat_byte(0x33);
+    let reverter = Address::repeat_byte(0x44);
+    // Increment slot zero before adopting the template. The second call should execute the adopted STOP.
+    let mut code = vec![0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0x73];
+    code.extend_from_slice(template.as_slice());
+    code.extend_from_slice(&[0xa7, 0x50, 0x00]);
+    let template_code = Bytecode::new_raw(vec![0x00].into());
+    let mut evm = test_evm([
+        (sender, U256::MAX, 0, approver_code(flags::APPROVE_EXECUTION_PAYMENT, false)),
+        (adopter, U256::ZERO, 0, Bytecode::new_raw(code.into())),
+        (template, U256::ZERO, 0, template_code.clone()),
+        (reverter, U256::ZERO, 0, reverter_code()),
+    ]);
+    let tx = approval_tx(sender, 0, evm.version().chain_id, vec![
+        empty_approval_frame(sender, flags::APPROVE_EXECUTION_PAYMENT),
+        empty_approval_frame(adopter, 0),
+        empty_approval_frame(adopter, 0),
+        empty_approval_frame(reverter, 0),
+    ]);
+    let outcome = execute(&mut evm, &tx);
+    assert_eq!(frame_statuses(&outcome), [1, 1, 1, 0]);
+    assert_eq!(
+        evm.state_mut().storage_slot_untracked(&adopter, &U256::ZERO).unwrap(),
+        U256::ONE
+    );
+    assert_eq!(evm.state_mut().code_untracked(&adopter).unwrap(), template_code);
 }

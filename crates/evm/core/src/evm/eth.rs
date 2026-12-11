@@ -4,7 +4,7 @@ use super::{
     EvmEnv, FoundryEvmFactory, FoundryEvmNetwork, FoundryExecutionHooks, FoundryTxConversion,
     TxPayload, eth_envelope_from_any_rpc, eth_tx, eth_tx_from_request, with_eip7702_delegations,
 };
-use crate::edgecov;
+use crate::frame_tx;
 use alloy_consensus::transaction::Recovered;
 use alloy_network::{AnyRpcTransaction, Ethereum};
 use alloy_primitives::{Address, Bytes, U256, address};
@@ -82,7 +82,7 @@ impl FoundryEvmFactory for EthEvmFactory {
     }
 
     fn execution_config(&self, spec: SpecId, version: Version) -> ExecutionConfig<BaseEvmTypes> {
-        edgecov::execution_config(spec, version)
+        frame_tx::execution_config(spec, version)
     }
 
     fn tx_registry(&self, spec: SpecId) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {

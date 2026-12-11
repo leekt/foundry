@@ -459,7 +459,8 @@ impl FromEvmVersion for SpecId {
             EvmVersion::Shanghai => Self::SHANGHAI,
             EvmVersion::Cancun => Self::CANCUN,
             EvmVersion::Prague => Self::PRAGUE,
-            EvmVersion::Osaka => Self::OSAKA,
+            // FrameTx uses pre-Amsterdam execution rules and the Osaka P256 precompile.
+            EvmVersion::Osaka | EvmVersion::Future => Self::OSAKA,
             EvmVersion::Amsterdam => Self::AMSTERDAM,
         }
     }
@@ -543,7 +544,7 @@ impl FromEvmVersion for OpSpecId {
             EvmVersion::Shanghai => Self::CANYON,
             EvmVersion::Cancun => Self::ECOTONE,
             EvmVersion::Prague => Self::ISTHMUS,
-            EvmVersion::Osaka | EvmVersion::Amsterdam => Self::KARST,
+            EvmVersion::Osaka | EvmVersion::Amsterdam | EvmVersion::Future => Self::KARST,
         }
     }
 }
@@ -678,7 +679,7 @@ impl FromEvmVersion for BaseSpecId {
             EvmVersion::Shanghai => BaseUpgrade::Canyon,
             EvmVersion::Cancun => BaseUpgrade::Ecotone,
             EvmVersion::Prague => BaseUpgrade::Isthmus,
-            EvmVersion::Osaka | EvmVersion::Amsterdam => BaseUpgrade::Azul,
+            EvmVersion::Osaka | EvmVersion::Amsterdam | EvmVersion::Future => BaseUpgrade::Azul,
         };
         Self::new(upgrade)
     }

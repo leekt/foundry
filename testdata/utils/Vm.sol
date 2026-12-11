@@ -19,6 +19,15 @@ interface Vm {
     struct EthGetProof { address account; uint256 balance; bytes32 codeHash; uint64 nonce; bytes32 storageHash; bytes[] accountProof; EthStorageProof[] storageProof; }
     struct DirEntry { string errorMessage; string path; uint64 depth; bool isDir; bool isSymlink; }
     struct FsMetadata { bool isDir; bool isSymlink; uint256 length; bool readOnly; uint256 modified; uint256 accessed; uint256 created; }
+    struct FrameTxFrame { uint8 mode; uint8 flags; address target; uint64 gasLimit; uint64 stateGasLimit; uint256 value; bytes data; uint8 status; uint64 executionGasUsed; uint64 stateGasUsed; }
+    struct FrameTxSignature { uint8 scheme; address signer; bytes32 msgHash; bytes signature; }
+    struct FrameTxBalanceDiff { address account; uint256 balanceBefore; uint256 balanceAfter; }
+    struct FrameTxStorageDiff { address account; uint256 key; uint256 valueBefore; uint256 valueAfter; }
+    struct FrameTxCodeDiff { address account; bytes32 codeHashBefore; bytes32 codeHashAfter; }
+    struct FrameTxNonceDiff { address account; uint64 nonceBefore; uint64 nonceAfter; }
+    struct FrameTxEvent { address emitter; bytes32[] topics; bytes data; }
+    struct FrameTxTrace { FrameTxBalanceDiff[] balanceDiffs; FrameTxStorageDiff[] storageDiffs; FrameTxCodeDiff[] codeDiffs; FrameTxNonceDiff[] nonceDiffs; FrameTxEvent[] events; uint256 gasPreCharge; address gasPayer; }
+    struct FrameTx { address sender; uint64 nonce; uint64 stateGasLeft; bytes32 sigHash; uint256 maxPriorityFeePerGas; uint256 maxFee; uint256 gasPrice; uint64 blobCount; uint64 frameIndex; FrameTxFrame[] frames; FrameTxSignature[] signatures; FrameTxTrace trace; uint64 approvableScopes; }
     struct Wallet { address addr; uint256 publicKeyX; uint256 publicKeyY; uint256 privateKey; }
     struct FfiResult { int32 exitCode; bytes stdout; bytes stderr; }
     struct ChainInfo { uint256 forkId; uint256 chainId; }
@@ -177,6 +186,7 @@ interface Vm {
     function broadcast(address signer) external;
     function broadcast(uint256 privateKey) external;
     function chainId(uint256 newChainId) external;
+    function clearFrameTx() external;
     function clearMockedCalls() external;
     function cloneAccount(address source, address target) external;
     function closeFile(string calldata path) external;
@@ -563,6 +573,7 @@ interface Vm {
     function setBlockhash(uint256 blockNumber, bytes32 blockHash) external;
     function setEnv(string calldata name, string calldata value) external;
     function setEvmVersion(string calldata evm) external;
+    function setFrameTx(FrameTx calldata frameTx) external;
     function setLogoURI(address token, string calldata newLogoURI) external;
     function setNonce(address account, uint64 newNonce) external;
     function setNonceUnsafe(address account, uint64 newNonce) external;

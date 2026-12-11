@@ -42,6 +42,7 @@ use foundry_evm_core::{
         TxPayload, TypesFor, evm_env,
     },
 };
+use foundry_evm_core::frame_tx::{FrameContext, set_frame_context};
 use foundry_evm_traces::TraceRequirements;
 use itertools::Itertools;
 use std::{
@@ -631,6 +632,24 @@ impl Cheatcode for chainIdCall {
         let (evm, db) = ccx.evm_db_mut();
         // A chain ID change is deferred to the next transaction while one is in flight.
         db.set_env(evm, env, ExecutionPhase::InFlight);
+        Ok(Default::default())
+    }
+}
+
+impl Cheatcode for setFrameTxCall {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, _ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        set_frame_context(Some(FrameContext {
+            tx: self.frameTx.clone(),
+            legacy_nonce: self.frameTx.nonce,
+            nonce_keys: Vec::new(),
+        }));
+        Ok(Default::default())
+    }
+}
+
+impl Cheatcode for clearFrameTxCall {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, _ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        set_frame_context(None);
         Ok(Default::default())
     }
 }

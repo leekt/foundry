@@ -409,6 +409,310 @@
       ]
     },
     {
+      "name": "FrameTxFrame",
+      "description": "A single frame of an EIP-8141 frame transaction, as reported by `FRAMEPARAM`\n and `FRAMEDATALOAD`/`FRAMEDATACOPY`.",
+      "fields": [
+        {
+          "name": "mode",
+          "ty": "uint8",
+          "description": "Frame mode: 0 DEFAULT, 1 VERIFY, 2 SENDER, 3 ASSERT, 4 DEP_VERIFY."
+        },
+        {
+          "name": "flags",
+          "ty": "uint8",
+          "description": "Frame flags. The low two bits are the approval scope."
+        },
+        {
+          "name": "target",
+          "ty": "address",
+          "description": "The frame's target, already resolved (a null target resolves to the sender)."
+        },
+        {
+          "name": "gasLimit",
+          "ty": "uint64",
+          "description": "Execution gas limit allotted to the frame (`limits.execution`)."
+        },
+        {
+          "name": "stateGasLimit",
+          "ty": "uint64",
+          "description": "State gas limit allotted to the frame (`limits.state`, EIP-8037)."
+        },
+        {
+          "name": "value",
+          "ty": "uint256",
+          "description": "Value transferred by the frame."
+        },
+        {
+          "name": "data",
+          "ty": "bytes",
+          "description": "Calldata supplied to the frame."
+        },
+        {
+          "name": "status",
+          "ty": "uint8",
+          "description": "Execution status: 0 failed, 1 success, 2 skipped. Only meaningful for a\n frame before the one currently executing."
+        },
+        {
+          "name": "executionGasUsed",
+          "ty": "uint64",
+          "description": "Execution gas recorded in the frame's receipt (`gas_used.execution`).\n Only meaningful for a frame before the one currently executing."
+        },
+        {
+          "name": "stateGasUsed",
+          "ty": "uint64",
+          "description": "State gas attributed to the frame's receipt (`gas_used.state`).\n Only meaningful for a frame before the one currently executing."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxSignature",
+      "description": "A signature entry of an EIP-8141 frame transaction, as reported by `SIGPARAM`.",
+      "fields": [
+        {
+          "name": "scheme",
+          "ty": "uint8",
+          "description": "Signature scheme: 0 ARBITRARY, 1 SECP256K1, or 2 P256."
+        },
+        {
+          "name": "signer",
+          "ty": "address",
+          "description": "The signer, already resolved. Ignored for ARBITRARY entries, which have\n no protocol-assigned signer."
+        },
+        {
+          "name": "msgHash",
+          "ty": "bytes32",
+          "description": "Explicit 32-byte digest, or zero when the entry signs the canonical hash."
+        },
+        {
+          "name": "signature",
+          "ty": "bytes",
+          "description": "Raw signature bytes. Only readable for ARBITRARY entries."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxBalanceDiff",
+      "description": "One net balance change. Entries must be ordered by ascending account.",
+      "fields": [
+        {
+          "name": "account",
+          "ty": "address",
+          "description": "Changed account."
+        },
+        {
+          "name": "balanceBefore",
+          "ty": "uint256",
+          "description": "Balance at transaction start."
+        },
+        {
+          "name": "balanceAfter",
+          "ty": "uint256",
+          "description": "Balance as of the ASSERT frame."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxStorageDiff",
+      "description": "One net storage change. Entries must be ordered by `(account, key)`.",
+      "fields": [
+        {
+          "name": "account",
+          "ty": "address",
+          "description": "Changed account."
+        },
+        {
+          "name": "key",
+          "ty": "uint256",
+          "description": "Changed storage key."
+        },
+        {
+          "name": "valueBefore",
+          "ty": "uint256",
+          "description": "Value at transaction start."
+        },
+        {
+          "name": "valueAfter",
+          "ty": "uint256",
+          "description": "Value as of the ASSERT frame."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxCodeDiff",
+      "description": "One net code-hash change. Entries must be ordered by ascending account.",
+      "fields": [
+        {
+          "name": "account",
+          "ty": "address",
+          "description": "Changed account."
+        },
+        {
+          "name": "codeHashBefore",
+          "ty": "bytes32",
+          "description": "Code hash at transaction start."
+        },
+        {
+          "name": "codeHashAfter",
+          "ty": "bytes32",
+          "description": "Code hash as of the ASSERT frame."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxNonceDiff",
+      "description": "One net nonce change. Entries must be ordered by ascending account.",
+      "fields": [
+        {
+          "name": "account",
+          "ty": "address",
+          "description": "Changed account."
+        },
+        {
+          "name": "nonceBefore",
+          "ty": "uint64",
+          "description": "Nonce at transaction start."
+        },
+        {
+          "name": "nonceAfter",
+          "ty": "uint64",
+          "description": "Nonce as of the ASSERT frame."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxEvent",
+      "description": "One event in transaction emission order.",
+      "fields": [
+        {
+          "name": "emitter",
+          "ty": "address",
+          "description": "Contract that emitted the event."
+        },
+        {
+          "name": "topics",
+          "ty": "bytes32[]",
+          "description": "Topics in LOG order, with at most four entries."
+        },
+        {
+          "name": "data",
+          "ty": "bytes",
+          "description": "Non-indexed event data."
+        }
+      ]
+    },
+    {
+      "name": "FrameTxTrace",
+      "description": "A precomputed EIP-7906 transaction trace for ASSERT introspection.\n Balance, code, and nonce entries must be ordered by account;\n storage entries by `(account, key)`; events remain in emission order.",
+      "fields": [
+        {
+          "name": "balanceDiffs",
+          "ty": "FrameTxBalanceDiff[]",
+          "description": "Net balance changes."
+        },
+        {
+          "name": "storageDiffs",
+          "ty": "FrameTxStorageDiff[]",
+          "description": "Net storage changes."
+        },
+        {
+          "name": "codeDiffs",
+          "ty": "FrameTxCodeDiff[]",
+          "description": "Net code-hash changes."
+        },
+        {
+          "name": "nonceDiffs",
+          "ty": "FrameTxNonceDiff[]",
+          "description": "Net nonce changes."
+        },
+        {
+          "name": "events",
+          "ty": "FrameTxEvent[]",
+          "description": "Events in global transaction log order."
+        },
+        {
+          "name": "gasPreCharge",
+          "ty": "uint256",
+          "description": "Total gas pre-charge deducted from the payer."
+        },
+        {
+          "name": "gasPayer",
+          "ty": "address",
+          "description": "Account charged the gas pre-charge."
+        }
+      ]
+    },
+    {
+      "name": "FrameTx",
+      "description": "An EIP-8141 frame transaction context. Passed to `setFrameTx`.",
+      "fields": [
+        {
+          "name": "sender",
+          "ty": "address",
+          "description": "The declared sender."
+        },
+        {
+          "name": "nonce",
+          "ty": "uint64",
+          "description": "The transaction's scalar wire nonce, reported by `TXPARAM(0x01)`."
+        },
+        {
+          "name": "stateGasLeft",
+          "ty": "uint64",
+          "description": "State gas remaining in the currently executing frame, reported by\n `TXPARAM(0x0C)`."
+        },
+        {
+          "name": "sigHash",
+          "ty": "bytes32",
+          "description": "The canonical signature hash, reported by `TXPARAM(0x08)`."
+        },
+        {
+          "name": "maxPriorityFeePerGas",
+          "ty": "uint256",
+          "description": "Maximum priority fee per gas, reported by `TXPARAM(0x03)`."
+        },
+        {
+          "name": "maxFee",
+          "ty": "uint256",
+          "description": "Total fee budget in wei, reported by `TXPARAM(0x04)`."
+        },
+        {
+          "name": "gasPrice",
+          "ty": "uint256",
+          "description": "Effective gas price, reported by `GASPRICE`."
+        },
+        {
+          "name": "blobCount",
+          "ty": "uint64",
+          "description": "Number of blob versioned hashes, reported by `TXPARAM(0x07)`."
+        },
+        {
+          "name": "frameIndex",
+          "ty": "uint64",
+          "description": "Index of the frame currently executing, reported by `TXPARAM(0x0A)`."
+        },
+        {
+          "name": "frames",
+          "ty": "FrameTxFrame[]",
+          "description": "Every frame in the transaction, in order."
+        },
+        {
+          "name": "signatures",
+          "ty": "FrameTxSignature[]",
+          "description": "Every signature entry, in order."
+        },
+        {
+          "name": "trace",
+          "ty": "FrameTxTrace",
+          "description": "Transaction-local state diff and event trace as of the current frame."
+        },
+        {
+          "name": "approvableScopes",
+          "ty": "uint64",
+          "description": "Scopes `APPROVE` may grant, mirroring `frame.flags & 0x3`. A frame that\n asks for anything outside this reverts, as the protocol requires."
+        }
+      ]
+    },
+    {
       "name": "Wallet",
       "description": "A wallet with a public and private key.",
       "fields": [
@@ -3699,6 +4003,26 @@
           73,
           221,
           210
+        ]
+      },
+      "group": "evm",
+      "status": "stable",
+      "safety": "unsafe"
+    },
+    {
+      "func": {
+        "id": "clearFrameTx",
+        "description": "Removes the EIP-8141 frame transaction context. The frame opcodes halt again.",
+        "declaration": "function clearFrameTx() external;",
+        "visibility": "external",
+        "mutability": "",
+        "signature": "clearFrameTx()",
+        "selector": "0x919ef806",
+        "selectorBytes": [
+          145,
+          158,
+          248,
+          6
         ]
       },
       "group": "evm",
@@ -11438,6 +11762,26 @@
       "group": "evm",
       "status": "stable",
       "safety": "safe"
+    },
+    {
+      "func": {
+        "id": "setFrameTx",
+        "description": "Installs an EIP-8141 frame transaction context, so that the frame opcodes\n(`APPROVE`, `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`,\n`SIGPARAM`, `SIGDATACOPY`, `RECENTROOTREFLOAD`, `TXTRACE`, `TXDIFF`, and\n`EVENTDATACOPY`) resolve. Without a context they halt, which is what the\nspecs require outside a frame transaction.",
+        "declaration": "function setFrameTx(FrameTx calldata frameTx) external;",
+        "visibility": "external",
+        "mutability": "",
+        "signature": "setFrameTx((address,uint64,uint64,bytes32,uint256,uint256,uint256,uint64,uint64,(uint8,uint8,address,uint64,uint64,uint256,bytes,uint8,uint64,uint64)[],(uint8,address,bytes32,bytes)[],((address,uint256,uint256)[],(address,uint256,uint256,uint256)[],(address,bytes32,bytes32)[],(address,uint64,uint64)[],(address,bytes32[],bytes)[],uint256,address),uint64))",
+        "selector": "0x0f32afcf",
+        "selectorBytes": [
+          15,
+          50,
+          175,
+          207
+        ]
+      },
+      "group": "evm",
+      "status": "stable",
+      "safety": "unsafe"
     },
     {
       "func": {

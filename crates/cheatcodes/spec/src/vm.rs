@@ -228,6 +228,151 @@ interface Vm {
         uint256 created;
     }
 
+    /// A single frame of an EIP-8141 frame transaction, as reported by `FRAMEPARAM`
+    /// and `FRAMEDATALOAD`/`FRAMEDATACOPY`.
+    struct FrameTxFrame {
+        /// Frame mode: 0 DEFAULT, 1 VERIFY, 2 SENDER, 3 ASSERT, 4 DEP_VERIFY.
+        uint8 mode;
+        /// Frame flags. The low two bits are the approval scope.
+        uint8 flags;
+        /// The frame's target, already resolved (a null target resolves to the sender).
+        address target;
+        /// Execution gas limit allotted to the frame (`limits.execution`).
+        uint64 gasLimit;
+        /// State gas limit allotted to the frame (`limits.state`, EIP-8037).
+        uint64 stateGasLimit;
+        /// Value transferred by the frame.
+        uint256 value;
+        /// Calldata supplied to the frame.
+        bytes data;
+        /// Execution status: 0 failed, 1 success, 2 skipped. Only meaningful for a
+        /// frame before the one currently executing.
+        uint8 status;
+        /// Execution gas recorded in the frame's receipt (`gas_used.execution`).
+        /// Only meaningful for a frame before the one currently executing.
+        uint64 executionGasUsed;
+        /// State gas attributed to the frame's receipt (`gas_used.state`).
+        /// Only meaningful for a frame before the one currently executing.
+        uint64 stateGasUsed;
+    }
+
+    /// A signature entry of an EIP-8141 frame transaction, as reported by `SIGPARAM`.
+    struct FrameTxSignature {
+        /// Signature scheme: 0 ARBITRARY, 1 SECP256K1, or 2 P256.
+        uint8 scheme;
+        /// The signer, already resolved. Ignored for ARBITRARY entries, which have
+        /// no protocol-assigned signer.
+        address signer;
+        /// Explicit 32-byte digest, or zero when the entry signs the canonical hash.
+        bytes32 msgHash;
+        /// Raw signature bytes. Only readable for ARBITRARY entries.
+        bytes signature;
+    }
+
+    /// One net balance change. Entries must be ordered by ascending account.
+    struct FrameTxBalanceDiff {
+        /// Changed account.
+        address account;
+        /// Balance at transaction start.
+        uint256 balanceBefore;
+        /// Balance as of the ASSERT frame.
+        uint256 balanceAfter;
+    }
+
+    /// One net storage change. Entries must be ordered by `(account, key)`.
+    struct FrameTxStorageDiff {
+        /// Changed account.
+        address account;
+        /// Changed storage key.
+        uint256 key;
+        /// Value at transaction start.
+        uint256 valueBefore;
+        /// Value as of the ASSERT frame.
+        uint256 valueAfter;
+    }
+
+    /// One net code-hash change. Entries must be ordered by ascending account.
+    struct FrameTxCodeDiff {
+        /// Changed account.
+        address account;
+        /// Code hash at transaction start.
+        bytes32 codeHashBefore;
+        /// Code hash as of the ASSERT frame.
+        bytes32 codeHashAfter;
+    }
+
+    /// One net nonce change. Entries must be ordered by ascending account.
+    struct FrameTxNonceDiff {
+        /// Changed account.
+        address account;
+        /// Nonce at transaction start.
+        uint64 nonceBefore;
+        /// Nonce as of the ASSERT frame.
+        uint64 nonceAfter;
+    }
+
+    /// One event in transaction emission order.
+    struct FrameTxEvent {
+        /// Contract that emitted the event.
+        address emitter;
+        /// Topics in LOG order, with at most four entries.
+        bytes32[] topics;
+        /// Non-indexed event data.
+        bytes data;
+    }
+
+    /// A precomputed EIP-7906 transaction trace for ASSERT introspection.
+    /// Balance, code, and nonce entries must be ordered by account;
+    /// storage entries by `(account, key)`; events remain in emission order.
+    struct FrameTxTrace {
+        /// Net balance changes.
+        FrameTxBalanceDiff[] balanceDiffs;
+        /// Net storage changes.
+        FrameTxStorageDiff[] storageDiffs;
+        /// Net code-hash changes.
+        FrameTxCodeDiff[] codeDiffs;
+        /// Net nonce changes.
+        FrameTxNonceDiff[] nonceDiffs;
+        /// Events in global transaction log order.
+        FrameTxEvent[] events;
+        /// Total gas pre-charge deducted from the payer.
+        uint256 gasPreCharge;
+        /// Account charged the gas pre-charge.
+        address gasPayer;
+    }
+
+    /// An EIP-8141 frame transaction context. Passed to `setFrameTx`.
+    struct FrameTx {
+        /// The declared sender.
+        address sender;
+        /// The transaction's scalar wire nonce, reported by `TXPARAM(0x01)`.
+        uint64 nonce;
+        /// State gas remaining in the currently executing frame, reported by
+        /// `TXPARAM(0x0C)`.
+        uint64 stateGasLeft;
+        /// The canonical signature hash, reported by `TXPARAM(0x08)`.
+        bytes32 sigHash;
+        /// Maximum priority fee per gas, reported by `TXPARAM(0x03)`.
+        uint256 maxPriorityFeePerGas;
+        /// Total fee budget in wei, reported by `TXPARAM(0x04)`.
+        uint256 maxFee;
+        /// Effective gas price, reported by `GASPRICE`.
+        uint256 gasPrice;
+        /// Number of blob versioned hashes, reported by `TXPARAM(0x07)`.
+        uint64 blobCount;
+        /// Index of the frame currently executing, reported by `TXPARAM(0x0A)`.
+        uint64 frameIndex;
+        /// Every frame in the transaction, in order.
+        FrameTxFrame[] frames;
+        /// Every signature entry, in order.
+        FrameTxSignature[] signatures;
+        /// Transaction-local state diff and event trace as of the current frame.
+        FrameTxTrace trace;
+        /// Scopes `APPROVE` may grant, mirroring `frame.flags & 0x3`. A frame that
+        /// asks for anything outside this reverts, as the protocol requires.
+        uint64 approvableScopes;
+    }
+
     /// A wallet with a public and private key.
     struct Wallet {
         /// The wallet's address.
@@ -633,6 +778,18 @@ interface Vm {
     /// Sets `block.chainid`.
     #[cheatcode(group = Evm, safety = Unsafe)]
     function chainId(uint256 newChainId) external;
+
+    /// Installs an EIP-8141 frame transaction context, so that the frame opcodes
+    /// (`APPROVE`, `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`,
+    /// `SIGPARAM`, `SIGDATACOPY`, `RECENTROOTREFLOAD`, `TXTRACE`, `TXDIFF`, and
+    /// `EVENTDATACOPY`) resolve. Without a context they halt, which is what the
+    /// specs require outside a frame transaction.
+    #[cheatcode(group = Evm, safety = Unsafe)]
+    function setFrameTx(FrameTx calldata frameTx) external;
+
+    /// Removes the EIP-8141 frame transaction context. The frame opcodes halt again.
+    #[cheatcode(group = Evm, safety = Unsafe)]
+    function clearFrameTx() external;
 
     /// Sets `block.coinbase`.
     #[cheatcode(group = Evm, safety = Unsafe)]

@@ -7015,12 +7015,14 @@ dependencies = [
  "base-common-consensus",
  "base-common-rpc-types",
  "derive_more",
+ "evm2",
  "op-alloy-consensus",
  "op-alloy-rpc-types",
  "serde",
  "serde_json",
  "tempo-alloy 1.16.0",
  "tempo-primitives 1.16.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

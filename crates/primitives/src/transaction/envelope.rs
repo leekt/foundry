@@ -1,7 +1,7 @@
 use super::{CIP64_TX_TYPE, TxCip64};
 use alloy_consensus::{
-    SignableTransaction, Signed, TransactionEnvelope, TxEip1559, TxEip2930, TxEnvelope, TxLegacy,
-    TxType, Typed2718,
+    Sealed, SignableTransaction, Signed, TransactionEnvelope, TxEip1559,
+    TxEip2930, TxEnvelope, TxLegacy, TxType, Typed2718,
     crypto::RecoveryError,
     transaction::{
         SignerRecoverable, TxEip7702, TxHashRef,
@@ -18,8 +18,6 @@ use tempo_primitives::{AASigned, TEMPO_TX_TYPE_ID, TempoSignature, TempoTransact
 #[cfg(all(feature = "base", not(feature = "optimism")))]
 use op_alloy_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
 
-#[cfg(any(feature = "base", feature = "optimism"))]
-use alloy_consensus::Sealed;
 
 #[cfg(feature = "base")]
 use base_common_consensus::{
@@ -32,6 +30,8 @@ use base_common_rpc_types::Transaction;
 use op_alloy_consensus::{
     DEPOSIT_TX_TYPE_ID, POST_EXEC_TX_TYPE_ID, PostExecPayload, TxDeposit, TxPostExec,
 };
+
+use super::frame::{FRAME_TX_TYPE_ID, TxFrame};
 
 //
 /// Container type for signed, typed transactions.
@@ -88,6 +88,14 @@ pub enum FoundryTxEnvelope {
     /// Celo CIP-64 dynamic fee transaction.
     #[envelope(ty = 0x7b)]
     Celo(Signed<TxCip64>),
+    /// [EIP-8141] frame transaction.
+    ///
+    /// Carries an explicit `sender` and no outer ECDSA signature, so it is
+    /// sealed with its hash rather than signed.
+    ///
+    /// [EIP-8141]: https://eips.ethereum.org/EIPS/eip-8141
+    #[envelope(ty = 6, typed = TxFrame)]
+    Frame(Sealed<TxFrame>),
 }
 
 impl FoundryTxEnvelope {
@@ -158,7 +166,7 @@ impl FoundryTxEnvelope {
             Self::PostExec(_) => Err(self),
             #[cfg(feature = "base")]
             Self::Eip8130(_) => Err(self),
-            Self::Tempo(_) | Self::Celo(_) => Err(self),
+            Self::Tempo(_) | Self::Celo(_) | Self::Frame(_) => Err(self),
         }
     }
 
@@ -216,6 +224,10 @@ impl FoundryTxEnvelope {
             #[cfg(feature = "base")]
             Self::Eip8130(tx) => tx.recover_sender()?,
             Self::Tempo(tx) => tx.signature().recover_signer(&tx.signature_hash())?,
+            // EIP-8141: the sender is declared in the envelope and there is no
+            // outer ECDSA signature to recover from. Authentication happens
+            // inside the frames, against the signature entries.
+            Self::Frame(tx) => tx.inner().sender,
         })
     }
 
@@ -288,6 +300,11 @@ impl FoundryTxType {
     pub const fn is_celo(&self) -> bool {
         matches!(self, Self::Celo)
     }
+
+    /// Returns `true` if this is an EIP-8141 frame transaction type.
+    pub const fn is_frame(&self) -> bool {
+        matches!(self, Self::Frame)
+    }
 }
 
 impl FoundryTypedTx {
@@ -321,6 +338,9 @@ impl FoundryTypedTx {
                 let tempo_sig: TempoSignature = signature.into();
                 FoundryTxEnvelope::Tempo(tx.into_signed(tempo_sig))
             }
+            // A frame transaction has no outer signature to fake: its sender is
+            // already explicit, so impersonation is just sealing it as-is.
+            Self::Frame(tx) => FoundryTxEnvelope::Frame(Sealed::new(tx)),
         }
     }
 
@@ -346,6 +366,11 @@ impl FoundryTypedTx {
     pub const fn is_tempo(&self) -> bool {
         matches!(self, Self::Tempo(_))
     }
+
+    /// Returns `true` if this is an EIP-8141 frame transaction.
+    pub const fn is_frame(&self) -> bool {
+        matches!(self, Self::Frame(_))
+    }
 }
 
 impl TxHashRef for FoundryTxEnvelope {
@@ -364,6 +389,7 @@ impl TxHashRef for FoundryTxEnvelope {
             #[cfg(feature = "base")]
             Self::Eip8130(t) => t.hash(),
             Self::Tempo(t) => t.hash(),
+            Self::Frame(t) => t.hash_ref(),
         }
     }
 }
@@ -437,6 +463,28 @@ impl TryFrom<AnyRpcTransaction> for FoundryTxEnvelope {
                 TxEnvelope::Eip7702(tx) => Ok(Self::Eip7702(tx)),
             },
             AnyTxEnvelope::Unknown(tx) => {
+                if tx.ty() == FRAME_TX_TYPE_ID {
+                    let expected_hash = tx.hash;
+                    let frame = tx.inner.into_fields().deserialize_into::<TxFrame>().map_err(|err| {
+                        ConversionError::Custom(format!(
+                            "Failed to deserialize frame transaction: {err}"
+                        ))
+                    })?;
+                    if from != frame.sender {
+                        return Err(ConversionError::Custom(format!(
+                            "Frame transaction sender mismatch: RPC from {from}, payload sender {}",
+                            frame.sender
+                        )));
+                    }
+                    let frame = Sealed::new(frame);
+                    if expected_hash != frame.hash() {
+                        return Err(ConversionError::Custom(format!(
+                            "Frame transaction hash mismatch: RPC hash {expected_hash}, computed hash {}",
+                            frame.hash()
+                        )));
+                    }
+                    return Ok(Self::Frame(frame));
+                }
                 if tx.ty() == CIP64_TX_TYPE {
                     let mut fields = tx.inner.into_fields();
                     fields.insert("hash".into(), serde_json::to_value(tx.hash).unwrap());
@@ -558,6 +606,7 @@ impl std::fmt::Display for FoundryTxType {
             Self::Eip8130 => write!(f, "eip8130"),
             Self::Tempo => write!(f, "tempo"),
             Self::Celo => write!(f, "celo"),
+            Self::Frame => write!(f, "frame"),
         }
     }
 }
@@ -590,6 +639,7 @@ impl From<FoundryTxEnvelope> for FoundryTypedTx {
             FoundryTxEnvelope::Eip8130(signed_tx) => Self::Eip8130(signed_tx.into_tx()),
             FoundryTxEnvelope::Tempo(signed_tx) => Self::Tempo(signed_tx.strip_signature()),
             FoundryTxEnvelope::Celo(signed_tx) => Self::Celo(signed_tx.strip_signature()),
+            FoundryTxEnvelope::Frame(sealed_tx) => Self::Frame(sealed_tx.into_inner()),
         }
     }
 }
@@ -671,6 +721,15 @@ mod tests {
         assert_eq!(payload.gas_refund_entries.len(), 11);
     }
 
+    fn frame_rpc_json(frame: &TxFrame, from: Address, hash: B256) -> serde_json::Value {
+        let mut value = serde_json::to_value(frame).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        fields.insert("type".to_owned(), serde_json::json!("0x6"));
+        fields.insert("from".to_owned(), serde_json::json!(from));
+        fields.insert("hash".to_owned(), serde_json::json!(hash));
+        value
+    }
+
     #[test]
     fn tx_type_predicates() {
         assert!(FoundryTxType::Legacy.is_legacy());
@@ -739,6 +798,31 @@ mod tests {
         {
             assert!(FoundryTxEnvelope::PostExec(Sealed::new(TxPostExec::default())).is_post_exec());
         }
+    }
+
+    #[test]
+    fn frame_rpc_conversion_checks_sender_hash_and_quantity_nonce() {
+        let frame = TxFrame {
+            chain_id: U256::from(1),
+            nonce: 1,
+            sender: Address::repeat_byte(0x11),
+            ..Default::default()
+        };
+        let sealed = Sealed::new(frame.clone());
+        let json = frame_rpc_json(&frame, frame.sender, sealed.hash());
+        assert_eq!(json["nonce"], "0x1");
+
+        let rpc: AnyRpcTransaction = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(FoundryTxEnvelope::try_from(rpc).unwrap(), FoundryTxEnvelope::Frame(sealed));
+
+        let mismatched_sender =
+            frame_rpc_json(&frame, Address::repeat_byte(0x22), Sealed::new(frame.clone()).hash());
+        let rpc: AnyRpcTransaction = serde_json::from_value(mismatched_sender).unwrap();
+        assert!(FoundryTxEnvelope::try_from(rpc).is_err());
+
+        let mismatched_hash = frame_rpc_json(&frame, frame.sender, B256::repeat_byte(0x33));
+        let rpc: AnyRpcTransaction = serde_json::from_value(mismatched_hash).unwrap();
+        assert!(FoundryTxEnvelope::try_from(rpc).is_err());
     }
 
     #[test]

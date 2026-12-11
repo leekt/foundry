@@ -222,6 +222,7 @@ impl FoundryTransactionRequest {
             }
             FoundryTxType::Tempo => self.complete_tempo(),
             FoundryTxType::Celo => self.as_ref().complete_1559(),
+            FoundryTxType::Frame => Err(vec!["frame txs must be sent via eth_sendRawTransaction"]),
         }
     }
 
@@ -553,6 +554,12 @@ impl From<FoundryTypedTx> for FoundryTransactionRequest {
                 let mut inner: TransactionRequest = tx.inner.into();
                 inner.transaction_type = Some(CIP64_TX_TYPE);
                 Self::Celo(Cip64TransactionRequest { inner, fee_currency: tx.fee_currency })
+            }
+            // A frame transaction has no flat request form: it carries a list
+            // of frames rather than a single to/value/data, so it can only be
+            // submitted raw and is never round-tripped through a request.
+            FoundryTypedTx::Frame(_) => {
+                unreachable!("frame txs have no transaction request representation")
             }
         }
     }

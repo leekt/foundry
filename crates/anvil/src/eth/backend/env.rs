@@ -31,6 +31,10 @@ pub struct CfgEnv {
     pub limit_contract_code_size: Option<usize>,
     /// Initcode size limit, `None` for twice the code size limit.
     pub limit_contract_initcode_size: Option<usize>,
+    /// Enables the EIP-8151 ecrecover code check.
+    pub enable_eip8151: bool,
+    /// Enables EIP-8298 deferred code installation.
+    pub enable_eip8298: bool,
     /// Skips the sender nonce check.
     pub disable_nonce_check: bool,
     /// Per-transaction gas limit cap, `None` for the spec's default.
@@ -61,6 +65,8 @@ impl Default for CfgEnv {
             tx_chain_id_check: true,
             limit_contract_code_size: None,
             limit_contract_initcode_size: None,
+            enable_eip8151: false,
+            enable_eip8298: false,
             disable_nonce_check: false,
             tx_gas_limit_cap: None,
             memory_limit: (1 << 32) - 1,

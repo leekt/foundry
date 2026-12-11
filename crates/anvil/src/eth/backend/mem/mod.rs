@@ -16,6 +16,7 @@ use crate::{
                 RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
                 apply_state_overrides,
             },
+            dependency::DependencyStore,
             env::{
                 BlobExcessGasAndPrice, BlockEnv, CfgEnv, EvmEnv, SpecId,
                 apply_chain_and_block_specific_env_changes_for_chain,
@@ -70,7 +71,7 @@ use alloy_consensus::{
     transaction::Recovered,
 };
 use alloy_eips::{
-    BlockNumHash, eip2935, eip4788,
+    BlockNumHash, Encodable2718, eip2935, eip4788,
     eip4844::{DATA_GAS_PER_BLOB, kzg_to_versioned_hash},
     eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS,
     eip7002, eip7251,
@@ -164,8 +165,10 @@ use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
 use foundry_evm_networks::{NetworkConfigs, arbitrum};
 use foundry_evm_traces::CallTraceDecoder;
 use foundry_primitives::{
-    FoundryHeader, FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest,
-    FoundryTxEnvelope, FoundryTxReceipt, FoundryTypedTx, TempoTransactionRequest,
+    EXPIRY_VERIFIER_ADDRESS, EXPIRY_VERIFIER_RUNTIME_CODE, FRAME_TX_TYPE_ID, FoundryHeader,
+    FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest, FoundryTxEnvelope,
+    FoundryTxReceipt, FoundryTypedTx, NONCE_MANAGER_ADDRESS, NONCE_MANAGER_CODE,
+    TempoTransactionRequest,
 };
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
@@ -1127,12 +1130,13 @@ fn call_config_from_tracer_config(
 /// The state diff treats empty accounts as absent, so created and newly funded accounts are
 /// marked as added.
 fn parity_trace_results(
-    inspector: TracingInspector,
+    mut inspector: TracingInspector,
     executed: &Executed,
     trace_types: &HashSet<TraceType>,
     db: &dyn DatabaseRef,
     spec: SpecId,
 ) -> Result<TraceResults, BlockchainError> {
+    inspector::finish_frame_trace(&mut inspector, executed.result.ext.frame.as_ref());
     Ok(inspector.into_parity_builder().into_trace_results_with_state_parts(
         &executed.result,
         &executed.state,
@@ -1266,6 +1270,18 @@ struct MiningCommitHook {
 #[cfg(test)]
 type StorageAccessHook = Box<dyn Fn() + Send + Sync>;
 
+/// Installs the local development profile's EIP-8141 expiry verifier and
+/// EIP-8250 nonce manager. Balances and stored nonce sequences are preserved.
+/// This opt-in overlay does not model a network's activation boundary or its
+/// reserved-address collision audit. EIP-8272's canonical code remains TBD.
+fn install_frame_transaction_predeploys(db: &mut dyn Db) -> Result<(), DatabaseError> {
+    db.set_code(EXPIRY_VERIFIER_ADDRESS, Bytes::from_static(EXPIRY_VERIFIER_RUNTIME_CODE))?;
+    db.set_code(NONCE_MANAGER_ADDRESS, Bytes::from_static(NONCE_MANAGER_CODE))?;
+    let nonce = db.basic_ref(NONCE_MANAGER_ADDRESS)?.map_or(0, |account| account.nonce).max(1);
+    db.set_nonce(NONCE_MANAGER_ADDRESS, nonce)?;
+    Ok(())
+}
+
 /// Owns the chain state and executes transactions on evm2.
 pub struct Backend<N: Network> {
     /// Access to Anvil's [`Db`] abstraction.
@@ -1292,6 +1308,8 @@ pub struct Backend<N: Network> {
     db: Arc<AsyncRwLock<Box<dyn Db>>>,
     /// stores all block related data in memory.
     blockchain: Blockchain<N>,
+    frame_transactions_enabled: bool,
+    dependencies: Arc<DependencyStore>,
     /// Historic states of previous blocks.
     states: Arc<RwLock<InMemoryBlockStates>>,
     /// EVM environment data of the chain (block env, cfg env).
@@ -1362,6 +1380,8 @@ impl<N: Network> Clone for Backend<N> {
         Self {
             db: self.db.clone(),
             blockchain: self.blockchain.clone(),
+            frame_transactions_enabled: self.frame_transactions_enabled,
+            dependencies: self.dependencies.clone(),
             states: self.states.clone(),
             evm_env: self.evm_env.clone(),
             networks: self.networks,
@@ -1989,7 +2009,40 @@ impl<N: Network> Backend<N> {
         false
     }
 
-    /// Returns an error if EIP1559 is not active (pre Berlin)
+    /// Returns the local dependency evidence and block proofs.
+    pub fn dependencies(&self) -> &DependencyStore {
+        &self.dependencies
+    }
+
+    /// Checks that the active execution profile supports frame transactions.
+    pub fn ensure_frame_transactions_supported(&self) -> Result<(), BlockchainError> {
+        if !self.frame_transactions_enabled {
+            return Err(BlockchainError::InvalidTransactionRequest(
+                "frame transactions are disabled; start Anvil with --enable-frame-transactions"
+                    .into(),
+            ));
+        }
+        if self.networks.is_celo()
+            || !matches!(self.hardfork(), FoundryHardfork::Ethereum(_))
+            || self.spec_id() >= SpecId::AMSTERDAM
+        {
+            return Err(BlockchainError::InvalidTransactionRequest(format!(
+                "frame transactions are unsupported by the active {:?} execution profile",
+                self.hardfork()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Applies the frame predeploys to the enabled Ethereum profile.
+    pub(crate) async fn apply_frame_transaction_activation(&self) -> Result<(), DatabaseError> {
+        if self.ensure_frame_transactions_supported().is_ok() {
+            install_frame_transaction_predeploys(&mut **self.db.write().await)?;
+        }
+        Ok(())
+    }
+
+    /// Returns an error if EIP1559 is not active (pre Berlin).
     pub fn ensure_eip1559_active(&self) -> Result<(), BlockchainError> {
         if self.is_eip1559() {
             return Ok(());
@@ -2221,18 +2274,15 @@ impl<N: Network> Backend<N> {
             tempo.snapshot(id, proof_state);
         }
         trace!(target: "backend", "creating snapshot {} at {}", id, num);
-        self.active_state_snapshots.lock().insert(
-            id,
-            StateSnapshot {
-                block_number: num,
-                block_hash: hash,
-                fees: self.fees.snapshot(),
-                time: self.time.snapshot(),
-                next_block: self.cheats.next_block_overrides(),
-                replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
-                gas_limit: self.evm_env.read().block_env.gas_limit,
-            },
-        );
+        self.active_state_snapshots.lock().insert(id, StateSnapshot {
+            block_number: num,
+            block_hash: hash,
+            fees: self.fees.snapshot(),
+            time: self.time.snapshot(),
+            next_block: self.cheats.next_block_overrides(),
+            replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
+            gas_limit: self.evm_env.read().block_env.gas_limit,
+        });
         id
     }
 
@@ -3076,6 +3126,7 @@ impl<N: Network> Backend<N> {
         let base_activation_admin = None;
         EvmOptions {
             hardfork,
+            recovery_accesses: None,
             celo_transfer: self.networks.is_celo(),
             precompile_factory: self.precompile_factory.clone(),
             cheats: Some(self.cheats.clone()),
@@ -3271,11 +3322,10 @@ impl<N: Network> Backend<N> {
         // Execute the block on a copy of the ecrecover overrides, and record the ones that each
         // transaction uses, so its replays apply them.
         let cheats = self.cheats.recording();
-        let evm = build_evm::<E>(
-            db,
-            evm_env,
-            &EvmOptions { cheats: Some(cheats.clone()), ..opts.clone() },
-        )?;
+        let evm = build_evm::<E>(db, evm_env, &EvmOptions {
+            cheats: Some(cheats.clone()),
+            ..opts.clone()
+        })?;
         let is_cancun = evm_env.cfg_env.spec >= SpecId::CANCUN;
         #[cfg_attr(not(any(feature = "base", feature = "optimism")), allow(unused_mut))]
         let mut executor =
@@ -3705,6 +3755,13 @@ impl<N: Network> Backend<N> {
         &self,
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FoundryTransactionRequest, BlockchainError> {
+        if request.transaction_type == Some(FRAME_TX_TYPE_ID)
+            || request.other.contains_key("frames")
+        {
+            return Err(BlockchainError::InvalidTransactionRequest(
+                "frame transactions are only accepted as raw signed envelopes".into(),
+            ));
+        }
         request
             .input
             .unique_input()
@@ -4262,14 +4319,30 @@ impl<N: Network> Backend<N> {
         Self::use_block_fees(&mut evm_env, &mut tx, block_fees);
         let mut inspector = AccessListInspector::new(initial)
             .with_excluded_from_tx(&tx.tx, evm_env.cfg_env.chain_id);
-        let executed = self.transact_call_with_inspector_ref(
-            state,
-            &evm_env,
-            &mut inspector,
-            &tx,
-            monad_context.as_mut().map(next_monad_context),
-        )?;
-        let access_list = inspector.into_access_list();
+        let mut opts = self.evm_options(&evm_env);
+        let recovered = evm_env
+            .cfg_env
+            .enable_eip8151
+            .then(foundry_evm_core::frame_tx::RecoveryAccesses::default);
+        opts.recovery_accesses = recovered.clone();
+        let context = self.tx_context(monad_context.as_mut().map(next_monad_context), &tx, false);
+        let executed = self.execute_tx(state, &evm_env, &opts, &tx, &context, &mut inspector)?;
+        let mut access_list = inspector.access_list();
+        if let Some(recovered) = recovered {
+            let precompiles = self.precompile_addresses(&evm_env)?;
+            for &address in recovered.lock().iter() {
+                if !inspector.excluded().contains(&address)
+                    && !precompiles.contains(&address)
+                    && !inspector.touched_slots().contains_key(&address)
+                {
+                    access_list.0.push(alloy_eips::eip2930::AccessListItem {
+                        address,
+                        storage_keys: vec![],
+                    });
+                }
+            }
+            access_list.sort();
+        }
         #[cfg(feature = "monad")]
         let access_list = if self.is_monad() {
             monad::normalize_access_list(access_list, self.monad_hardfork())
@@ -4429,6 +4502,15 @@ impl<N: Network> Backend<N> {
             Some(info),
             block.header.base_fee_per_gas(),
         ))
+    }
+
+    /// Returns canonical EIP-2718 bytes for a locally mined transaction.
+    pub fn raw_mined_transaction_by_hash(&self, hash: B256) -> Option<Bytes> {
+        let storage = self.blockchain.storage.read();
+        let MinedTransaction { info, block_hash, .. } = storage.transactions.get(&hash)?;
+        let block = storage.blocks.get(block_hash)?;
+        let transaction = block.body.transactions.get(info.transaction_index as usize)?.clone();
+        Some(transaction.into_inner().into_canonical().encoded_2718().into())
     }
 
     /// Returns the traces for the given transaction
@@ -5177,7 +5259,13 @@ impl<N: Network> Backend<N> {
         let time = TimeManager::new(start_timestamp);
         time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
+        let cfg = node_config.read().await;
+        let frame_transactions_enabled = cfg.enable_frame_transactions;
+        let dependencies = Arc::new(DependencyStore::new(cfg.dependency_backend.clone()));
+        drop(cfg);
         let backend = Self {
+            frame_transactions_enabled,
+            dependencies,
             db,
             blockchain,
             states: Arc::new(RwLock::new(states)),
@@ -5509,7 +5597,9 @@ impl<N: Network> Backend<N> {
         tempo_hardfork: Option<TempoHardfork>,
         genesis_hash: B256,
         install_create2_deployer: bool,
+        enable_frame_transactions: bool,
     ) -> Result<(), DatabaseError> {
+        let is_ethereum = matches!(hardfork, FoundryHardfork::Ethereum(_));
         for (account, info) in genesis.account_infos() {
             db.insert_account(account, info);
         }
@@ -5536,6 +5626,9 @@ impl<N: Network> Backend<N> {
         }
 
         genesis.apply_genesis_json_alloc(db)?;
+        if is_ethereum && enable_frame_transactions && SpecId::from(hardfork) < SpecId::AMSTERDAM {
+            install_frame_transaction_predeploys(db)?;
+        }
         for (&address, &balance) in funded_accounts {
             let mut info = db.basic_ref(address)?.unwrap_or_default();
             info.balance = balance;
@@ -5740,6 +5833,15 @@ impl<N: Network> Backend<N> {
                 true,
             )
             .await?;
+            let hardfork =
+                staged_client_config.hardfork.unwrap_or_else(|| staged_config.get_hardfork());
+            if staged_config.enable_frame_transactions
+                && !self.networks.is_celo()
+                && matches!(hardfork, FoundryHardfork::Ethereum(_))
+                && SpecId::from(hardfork) < SpecId::AMSTERDAM
+            {
+                install_frame_transaction_predeploys(&mut **staged_db.write().await)?;
+            }
 
             #[cfg(feature = "monad")]
             if self.is_monad() {
@@ -5985,23 +6087,24 @@ impl<N: Network> Backend<N> {
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
-        staged_cfg.disable_eip3607 = true;
+        staged_cfg.disable_eip3607 = !staged_config.enable_eip3607;
+        let ethereum =
+            matches!(local_hardfork, FoundryHardfork::Ethereum(_)) && !self.networks.is_celo();
+        staged_cfg.enable_eip8151 = staged_config.enable_eip8151 && ethereum;
+        staged_cfg.enable_eip8298 = staged_config.enable_eip8298 && ethereum;
         staged_cfg.disable_block_gas_limit = staged_config.disable_block_gas_limit;
         if let Some(memory_limit) = staged_config.memory_limit {
             staged_cfg.memory_limit = memory_limit;
         }
-        let staged_env = EvmEnv::new(
-            staged_cfg,
-            BlockEnv {
-                number: U256::from(genesis_number),
-                beneficiary: local_beneficiary,
-                timestamp: U256::from(genesis_timestamp),
-                gas_limit: local_gas_limit,
-                basefee: genesis_base_fee,
-                prevrandao: Some(B256::ZERO),
-                ..Default::default()
-            },
-        );
+        let staged_env = EvmEnv::new(staged_cfg, BlockEnv {
+            number: U256::from(genesis_number),
+            beneficiary: local_beneficiary,
+            timestamp: U256::from(genesis_timestamp),
+            gas_limit: local_gas_limit,
+            basefee: genesis_base_fee,
+            prevrandao: Some(B256::ZERO),
+            ..Default::default()
+        });
 
         let base_fee = staged_fees.is_eip1559().then_some(genesis_base_fee);
         let header = genesis_header(&staged_env, base_fee, genesis_timestamp, genesis_number);
@@ -6041,6 +6144,7 @@ impl<N: Network> Backend<N> {
             local_tempo_hardfork,
             staged_storage.genesis_hash,
             install_create2_deployer,
+            staged_config.enable_frame_transactions && !self.networks.is_celo(),
         )?;
         #[cfg(feature = "base")]
         if self.is_base() {
@@ -7226,6 +7330,15 @@ where
                 }
                 let not_yet_valid = pool_result.not_yet_valid;
 
+                let dependency_proof = self
+                    .dependencies
+                    .prove_block(included.iter().filter_map(|tx| {
+                        match tx.pending_transaction.transaction.as_ref() {
+                            FoundryTxEnvelope::Frame(frame) => Some((tx.hash(), frame.inner())),
+                            _ => None,
+                        }
+                    }))
+                    .map_err(BlockchainError::Message)?;
                 let account_nonces = block_state
                     .accounts()
                     .filter_map(|(address, account)| {
@@ -7309,6 +7422,9 @@ where
                     // Re-mining after a rewind can produce an already cached hash.
                     proof_states.remove_block_states(&[block_hash]);
                     proof_states.insert(block_hash, StateDb::new(SealedAccounts(proof_state)));
+                }
+                if let Some(proof) = dependency_proof {
+                    self.dependencies.insert_block(block_hash, proof);
                 }
                 db.insert_block_hash(U256::from(block_info.block.header.number()), block_hash);
                 self.time.commit_next_timestamp(pending_timestamp);
@@ -7688,10 +7804,9 @@ where
         max_fee: U256,
     ) -> Result<Address, BlockchainError> {
         let preferred = self
-            .tempo_view_call(
-                TIP_FEE_MANAGER_ADDRESS,
-                IFeeManager::userTokensCall { user: fee_payer },
-            )
+            .tempo_view_call(TIP_FEE_MANAGER_ADDRESS, IFeeManager::userTokensCall {
+                user: fee_payer,
+            })
             .await?
             .unwrap_or_default();
         if !preferred.is_zero() {
@@ -9201,6 +9316,7 @@ where
                 )?;
                 ensure_replay_matches_mined(mined, &executed)?;
                 let tracer = inspector.tracer.as_mut().expect("the replay inspector traces");
+                inspector::finish_frame_trace(tracer, executed.result.ext.frame.as_ref());
                 tracer.set_transaction_gas_limit(tx.gas_limit());
                 let output = mined.out.clone().unwrap_or_default();
                 traces.push(TraceResult::Success {
@@ -9251,7 +9367,11 @@ where
                                 let frame = self.replay_tx_with_inspector(
                                     tx.info.transaction_hash,
                                     |_| inspector,
-                                    |_, _, inspector, prepared, _| {
+                                    |executed, _, mut inspector, prepared, _| {
+                                        inspector::finish_frame_trace(
+                                            &mut inspector,
+                                            executed.result.ext.frame.as_ref(),
+                                        );
                                         inspector
                                             .with_transaction_gas_limit(prepared.tx.gas_limit())
                                             .geth_builder()
@@ -10740,6 +10860,7 @@ impl Backend<FoundryNetwork> {
                             canonical_logs.clone(),
                             cumulative_charged_gas,
                             result.ext.eip8130_committed_phases,
+                            result.ext.frame.clone(),
                         )
                     };
                     #[cfg(not(any(feature = "base", feature = "optimism")))]
@@ -10749,6 +10870,7 @@ impl Backend<FoundryNetwork> {
                         canonical_logs.clone(),
                         cumulative_charged_gas,
                         result.ext.eip8130_committed_phases,
+                        result.ext.frame.clone(),
                     );
                     receipts.push(receipt);
                     transaction_envelopes.push(tx.as_ref().clone());
@@ -11598,6 +11720,40 @@ where
     ) -> Result<(), InvalidTransactionError> {
         let tx = &pending.transaction;
 
+        if let FoundryTxEnvelope::Frame(sealed) = tx.as_ref() {
+            let body = sealed.inner();
+            self.ensure_frame_transactions_supported()
+                .map_err(|e| InvalidTransactionError::Rejected(e.to_string()))?;
+            body.validate()
+                .and_then(|()| body.validate_signatures())
+                .map_err(|e| InvalidTransactionError::Rejected(e.to_string()))?;
+            if body.chain_id != self.chain_id() {
+                return Err(InvalidTransactionError::InvalidChainId);
+            }
+            if !body.uses_keyed_nonces() && body.nonce < account.nonce {
+                return Err(InvalidTransactionError::NonceTooLow);
+            }
+            if !evm_env.cfg_env.disable_block_gas_limit
+                && body.max_gas() > evm_env.block_env.gas_limit
+            {
+                return Err(InvalidTransactionError::GasTooHigh(ErrDetail {
+                    detail: "frame gas exceeds block gas limit".into(),
+                }));
+            }
+            let blobs = body.blob_versioned_hashes.len();
+            if blobs > 0 && evm_env.cfg_env.spec < SpecId::CANCUN {
+                return Err(InvalidTransactionError::Rejected("frame blobs require Cancun".into()));
+            }
+            let cap = self.blob_params().max_blobs_per_tx as usize;
+            if blobs > cap {
+                return Err(InvalidTransactionError::TooManyBlobs(blobs, cap));
+            }
+            let blob_base =
+                evm_env.block_env.blob_excess_gas_and_price.as_ref().map_or(0, |b| b.blob_gasprice);
+            body.fee_budget(evm_env.block_env.basefee, blob_base)
+                .ok_or(InvalidTransactionError::FeeCapTooLow)?;
+            return Ok(());
+        }
         if let Some(tx_chain_id) = tx.chain_id() {
             let chain_id = self.chain_id();
             if chain_id.to::<u64>() != tx_chain_id {
@@ -11870,7 +12026,9 @@ where
         if tx.transaction.as_ref().is_eip8130() {
             return Ok(());
         }
-        if tx.nonce() > account.nonce {
+        if tx.nonce() > account.nonce
+            && !matches!(tx.transaction.as_ref(), FoundryTxEnvelope::Frame(f) if f.inner().uses_keyed_nonces())
+        {
             return Err(InvalidTransactionError::NonceTooHigh);
         }
         Ok(())
@@ -12039,6 +12197,44 @@ pub(crate) fn transaction_build_with_block_hash(
             }
             Err(_) => {
                 error!(target: "backend", "failed to serialize tempo transaction");
+            }
+        }
+    }
+
+    // An EIP-8141 frame transaction has no top-level call and no outer
+    // signature, so it cannot be expressed as an `TxEnvelope`; report it the way
+    // the other non-standard types are reported, as a typed unknown envelope.
+    if let FoundryTxEnvelope::Frame(frame_tx) = eth_transaction.as_ref() {
+        let frame_tx = frame_tx.inner();
+        let ser = serde_json::to_value(frame_tx).expect("could not serialize TxFrame");
+
+        match OtherFields::try_from(ser) {
+            Ok(mut fields) => {
+                // Fields every consumer of a transaction expects. A frame
+                // transaction has no single target, value or calldata; the
+                // frames it carries do, and they are in `fields` already.
+                fields.insert(String::from("nonce"), serde_json::json!(U64::from(frame_tx.nonce)));
+                fields
+                    .insert(String::from("gas"), serde_json::json!(U64::from(frame_tx.max_gas())));
+                fields.insert(String::from("value"), serde_json::json!(U256::ZERO));
+                fields.insert(String::from("input"), serde_json::json!(Bytes::new()));
+                fields.insert(String::from("to"), serde_json::json!(frame_tx.sender));
+
+                let inner = UnknownTypedTransaction::new(AnyTxType(FRAME_TX_TYPE_ID), fields);
+                let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+                    hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
+                    inner,
+                });
+                return build_rpc_transaction(
+                    envelope,
+                    mined_from.unwrap_or(frame_tx.sender),
+                    block,
+                    info,
+                    Some(eth_transaction.as_ref().effective_gas_price(base_fee)),
+                );
+            }
+            Err(_) => {
+                error!(target: "backend", "failed to serialize frame transaction");
             }
         }
     }
@@ -12581,7 +12777,11 @@ mod tests {
         let (replay_api, _replay_handle) = spawn(config()).await;
         replay_api
             .backend
-            .apply_fork_transaction_replay(ForkTransactionReplay { source_block, target_index: 0 })
+            .apply_fork_transaction_replay(ForkTransactionReplay {
+                source_block,
+                target_index: 0,
+                raw_frame_transactions: Default::default(),
+            })
             .await
             .unwrap();
 

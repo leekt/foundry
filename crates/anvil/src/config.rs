@@ -7,6 +7,7 @@ use crate::{
                 BlobExcessGasAndPrice, BlockEnv, CfgEnv, EvmEnv, SpecId,
                 apply_chain_and_block_specific_env_changes_for_chain, block_env_from_header,
             },
+            dependency::DependencyBackend,
             fork::{
                 ClientFork, ClientForkConfig, ForkEndpointIdentity, ensure_fork_network_supported,
             },
@@ -27,7 +28,7 @@ use alloy_eips::{BlockId, eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_genesis::Genesis;
 use alloy_network::{AnyNetwork, AnyRpcBlock, BlockResponse, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, BlockNumber, TxHash, U64, U256, hex, keccak256, map::HashMap, utils::Unit,
+    Address, B256, BlockNumber, Bytes, TxHash, U64, U256, hex, keccak256, map::HashMap, utils::Unit,
 };
 use alloy_provider::Provider;
 use alloy_rpc_types::anvil::{Metadata, NodeInfo};
@@ -53,6 +54,7 @@ use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
 use foundry_evm_traces::{CallTraceDecoderBuilder, identifier::SignaturesIdentifier};
 use foundry_fork_db::ForkBlock;
+use foundry_primitives::FRAME_TX_TYPE_ID;
 use parking_lot::RwLock;
 use rand_08::{Rng, thread_rng};
 use serde_json::{Value, json};
@@ -214,6 +216,7 @@ fn decode_node_info(mut value: Value) -> serde_json::Result<(NodeInfo, Option<Bl
 pub(crate) struct ForkTransactionReplay {
     pub(crate) source_block: AnyRpcBlock,
     pub(crate) target_index: usize,
+    pub(crate) raw_frame_transactions: HashMap<usize, Bytes>,
 }
 
 /// The default IPC endpoint
@@ -241,6 +244,16 @@ pub struct NodeConfig {
     /// If set to `true`, enables the tx gas limit as imposed by Osaka (EIP-7825). From Amsterdam,
     /// the cap always applies to regular gas only (EIP-8037).
     pub enable_tx_gas_limit: bool,
+    /// Enables experimental EIP-8151 account-code restricted ECRecover on the canonical Ethereum
+    /// execution profile.
+    pub enable_eip8151: bool,
+    /// Enables experimental EIP-8298 `SETCODEFROM` on the canonical Ethereum execution profile.
+    pub enable_eip8298: bool,
+    /// Enforces EIP-3607: reject transactions whose sender has deployed code.
+    /// Off by default so contracts can be impersonated.
+    pub enable_eip3607: bool,
+    /// Enables the experimental EIP-8141 Frame transaction profile.
+    pub enable_frame_transactions: bool,
     /// Default gas price for all txs
     pub gas_price: Option<u128>,
     /// Default base fee
@@ -360,6 +373,8 @@ pub struct NodeConfig {
     pub memory_limit: Option<u64>,
     /// Factory used by `anvil` to extend the EVM's precompiles.
     pub precompile_factory: Option<Arc<dyn PrecompileFactory>>,
+    /// EIP-8288 proof system. Without one, dependencies are trusted.
+    pub dependency_backend: Option<Arc<dyn DependencyBackend>>,
     /// Networks to enable features for.
     pub networks: NetworkConfigs,
     /// Overrides the Base activation-registry administrator.
@@ -672,6 +687,10 @@ impl Default for NodeConfig {
             gas_limit: None,
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
+            enable_eip8151: false,
+            enable_eip8298: false,
+            enable_eip3607: false,
+            enable_frame_transactions: false,
             gas_price: None,
             hardfork: None,
             signer_accounts: genesis_accounts.clone(),
@@ -731,6 +750,7 @@ impl Default for NodeConfig {
             slots_in_an_epoch: DEFAULT_SLOTS_IN_AN_EPOCH,
             memory_limit: None,
             precompile_factory: None,
+            dependency_backend: None,
             networks: Default::default(),
             #[cfg(feature = "base")]
             base_activation_admin: None,
@@ -939,6 +959,50 @@ impl NodeConfig {
     #[must_use]
     pub const fn enable_tx_gas_limit(mut self, enable_tx_gas_limit: bool) -> Self {
         self.enable_tx_gas_limit = enable_tx_gas_limit;
+        self
+    }
+
+    /// Enables experimental EIP-8151 account-code restricted ECRecover.
+    #[must_use]
+    pub const fn enable_eip8151(mut self, enabled: bool) -> Self {
+        self.enable_eip8151 = enabled;
+        self
+    }
+
+    /// Enforces EIP-3607, as mainnet does. Impersonating an account turns it off again.
+    #[must_use]
+    pub const fn with_eip3607(mut self, enabled: bool) -> Self {
+        self.enable_eip3607 = enabled;
+        self
+    }
+
+    /// Enables experimental EIP-8298 `SETCODEFROM`.
+    #[must_use]
+    pub const fn enable_eip8298(mut self, enabled: bool) -> Self {
+        self.enable_eip8298 = enabled;
+        self
+    }
+
+    /// Rejects EIP-8151 and EIP-8298 outside the canonical Ethereum execution profile.
+    pub(crate) fn validate_eip8151_profile(&self) -> eyre::Result<()> {
+        let ethereum_profile =
+            self.networks.execution_network().is_ethereum() && !self.networks.is_celo();
+        for (enabled, eip) in [(self.enable_eip8151, "EIP-8151"), (self.enable_eip8298, "EIP-8298")]
+        {
+            if enabled && !ethereum_profile {
+                eyre::bail!(
+                    "{eip} is only supported by the canonical Ethereum execution profile; active profile is `{}`",
+                    self.networks.execution_profile_name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Enables the experimental EIP-8141 Frame transaction profile.
+    #[must_use]
+    pub const fn with_frame_transactions(mut self, enabled: bool) -> Self {
+        self.enable_frame_transactions = enabled;
         self
     }
 
@@ -1394,6 +1458,14 @@ impl NodeConfig {
         self
     }
 
+    /// Enforces EIP-8288: dependency transactions need a verified wrapper and
+    /// every block carries an aggregated dependency proof built by `backend`.
+    #[must_use]
+    pub fn with_dependency_backend(mut self, backend: impl DependencyBackend + 'static) -> Self {
+        self.dependency_backend = Some(Arc::new(backend));
+        self
+    }
+
     /// Enable features for provided networks.
     #[must_use]
     pub const fn with_networks(mut self, networks: NetworkConfigs) -> Self {
@@ -1552,6 +1624,8 @@ impl NodeConfig {
     {
         // configure the revm environment
 
+        self.validate_eip8151_profile()?;
+
         let mut cfg = CfgEnv::default();
         self.set_cfg_spec(&mut cfg, self.get_hardfork());
 
@@ -1560,7 +1634,7 @@ impl NodeConfig {
         // EIP-3607 rejects transactions from senders with deployed code.
         // If EIP-3607 is enabled it can cause issues during fuzz/invariant tests if the
         // caller is a contract. So we disable the check by default.
-        cfg.disable_eip3607 = true;
+        cfg.disable_eip3607 = !self.enable_eip3607;
         cfg.disable_block_gas_limit = self.disable_block_gas_limit;
 
         if let Some(value) = self.memory_limit {
@@ -1610,6 +1684,12 @@ impl NodeConfig {
                     Arc::new(TokioRwLock::new(Box::new(StateRootDb::new(track_history))));
                 (db, None, None)
             };
+
+        // Fork discovery can resolve an initially unspecified network to a custom execution
+        // profile. Enable Ethereum-only experimental EIPs after that profile is final.
+        self.validate_eip8151_profile()?;
+        evm_env.cfg_env.enable_eip8151 = self.enable_eip8151;
+        evm_env.cfg_env.enable_eip8298 = self.enable_eip8298;
 
         // if provided use all settings of `genesis.json`
         if let Some(ref genesis) = self.genesis {
@@ -2661,11 +2741,39 @@ async fn derive_block_and_replay(
                         )
                     },
                 )?;
-            let replay = validate_fork_transaction_replay(
+            let mut replay = validate_fork_transaction_replay(
                 *transaction_hash,
                 &transaction,
                 transaction_block,
             )?;
+            for (index, source_transaction) in replay
+                .source_block
+                .transactions()
+                .as_transactions()
+                .expect("full source block validated during replay resolution")
+                .iter()
+                .take(replay.target_index.saturating_add(1))
+                .enumerate()
+            {
+                if source_transaction.transaction_type() != Some(FRAME_TX_TYPE_ID) {
+                    continue;
+                }
+                let hash = source_transaction.tx_hash();
+                let raw = provider
+                    .raw_request::<_, Option<Bytes>>("eth_getRawTransactionByHash".into(), (hash,))
+                    .await?
+                    .ok_or_else(|| {
+                        eyre::eyre!(
+                            "raw frame transaction {hash} was not found at source index {index}"
+                        )
+                    })?;
+                eyre::ensure!(
+                    keccak256(&raw) == hash,
+                    "raw frame transaction at source index {index} hashes to {}, expected {hash}",
+                    keccak256(&raw)
+                );
+                replay.raw_frame_transactions.insert(index, raw);
+            }
             Ok((transaction_block_number.saturating_sub(1), Some(replay)))
         }
     }
@@ -2724,7 +2832,11 @@ fn validate_fork_transaction_replay(
         );
     }
 
-    Ok(ForkTransactionReplay { source_block, target_index })
+    Ok(ForkTransactionReplay {
+        source_block,
+        target_index,
+        raw_frame_transactions: HashMap::default(),
+    })
 }
 
 /// Fork delimiter used to specify which block or transaction to fork from.
@@ -3012,6 +3124,27 @@ mod tests {
         let switched = switched.fork_source_id(&other);
         assert_ne!(switched, config(vec![other.clone()], headers).fork_source_id(&other));
         assert_ne!(switched, config(vec![other.clone()], vec![]).fork_source_id(&other));
+    }
+
+    #[test]
+    fn eip8151_is_limited_to_the_ethereum_execution_profile() {
+        NodeConfig::test().enable_eip8151(true).validate_eip8151_profile().unwrap();
+        NodeConfig::test()
+            .with_networks(NetworkConfigs::with_ethereum())
+            .enable_eip8151(true)
+            .validate_eip8151_profile()
+            .unwrap();
+
+        let assert_unsupported = |config: NodeConfig, profile: &str| {
+            let err = config.enable_eip8151(true).validate_eip8151_profile().unwrap_err();
+            assert!(err.to_string().contains(profile), "unexpected error: {err}");
+        };
+        assert_unsupported(NodeConfig::test_tempo(), "tempo");
+        assert_unsupported(NodeConfig::test().with_networks(NetworkConfigs::with_celo()), "celo");
+        #[cfg(feature = "optimism")]
+        assert_unsupported(NodeConfig::test().with_optimism(), "optimism");
+        #[cfg(feature = "monad")]
+        assert_unsupported(NodeConfig::test_monad(), "monad");
     }
 
     #[test]

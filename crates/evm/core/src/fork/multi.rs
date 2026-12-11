@@ -881,7 +881,7 @@ fn create_backend(
 /// The disk cache keeps the block environment layout written before evm2, so existing caches stay
 /// valid.
 /// `excess_blob_gas` is the fork header's, which evm2 only keeps as the blob base fee.
-fn cache_block_env(block: &evm2::env::BlockEnv, excess_blob_gas: Option<u64>) -> BlockEnv {
+fn cache_block_env<E>(block: &evm2::env::BlockEnvExt<E>, excess_blob_gas: Option<u64>) -> BlockEnv {
     let mut env = BlockEnv {
         number: block.number,
         beneficiary: block.beneficiary,
@@ -1105,14 +1105,10 @@ mod tests {
 
         for profile in [NetworkConfigs::default(), NetworkConfigs::with_ethereum()] {
             let cached = Fork::test(url, None, None, None, block, context(1));
-            let candidate = Fork::test(
-                url,
-                None,
-                None,
-                Some(1),
-                block,
-                ForkContext { network_profile: profile, ..context(1) },
-            );
+            let candidate = Fork::test(url, None, None, Some(1), block, ForkContext {
+                network_profile: profile,
+                ..context(1)
+            });
             let id = ForkId::resolved(url, &candidate);
             assert_eq!(id, ForkId::resolved(url, &cached));
             assert_eq!(candidate.fingerprint(), cached.fingerprint());

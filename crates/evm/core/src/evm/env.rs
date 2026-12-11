@@ -132,6 +132,33 @@ pub fn carry_execution_policy(
 /// These operate on the running EVM, independently of factory configuration. evm2 still owns
 /// transaction and frame execution; the lifecycle and inspectors coordinate these hooks.
 pub trait FoundryExecutionHooks: EvmTypes {
+    /// Collects paid EIP-8151 account reads during access list generation.
+    fn set_recovery_accesses(
+        _evm: &mut Evm<'_, Self>,
+        _accesses: crate::frame_tx::RecoveryAccesses,
+    ) {
+    }
+
+    /// Applies optional canonical Ethereum execution rules to a block.
+    fn set_ethereum_options(
+        _block: &mut BlockEnv<Self>,
+        _options: crate::frame_tx::EthereumOptions,
+    ) {
+    }
+
+    /// Sets the frame transaction context supplied by a Forge test.
+    fn set_frame_context(
+        _evm: &mut Evm<'_, Self>,
+        _context: Option<crate::frame_tx::FrameContext>,
+    ) -> bool {
+        false
+    }
+
+    /// Whether a fixture call to this target must execute statically.
+    fn fixture_is_static(_evm: &Evm<'_, Self>, _target: alloy_primitives::Address) -> bool {
+        false
+    }
+
     /// Folds the running transaction's execution so far into network state derived from it, such
     /// as Monad's reserve-balance tracker. Call it before Foundry changes that state outside
     /// execution, then call [`Self::refresh_transaction`].
@@ -292,6 +319,11 @@ unsafe impl<E: SendableExt> Sync for StoredExt<E> {}
 ///
 /// The shared `TxResult::stop` carries the outcome.
 pub trait FoundryTxResultExt: Clone + Debug + Default + 'static {
+    /// Consensus metadata for a completed EIP-8141 transaction.
+    fn frame_outcome(&self) -> Option<&crate::frame_tx::FrameOutcome> {
+        None
+    }
+
     /// Returns whether an OP-stack deposit failed and kept only its mint and nonce bump.
     fn is_failed_deposit(&self) -> bool {
         false

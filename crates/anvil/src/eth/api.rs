@@ -16,9 +16,9 @@ use crate::{
     ClientFork, LoggingManager, Miner, MiningMode, StorageInfo,
     eth::{
         backend::{
-            self, db::SerializableState, mem::MIN_TRANSACTION_GAS,
-            notifications::ChainNotifications, tempo_consensus::TempoConsensusIdentity,
-            validate::TransactionValidator,
+            self, db::SerializableState, dependency::BlockDependencyProof,
+            mem::MIN_TRANSACTION_GAS, notifications::ChainNotifications,
+            tempo_consensus::TempoConsensusIdentity, validate::TransactionValidator,
         },
         error::{
             BlockchainError, FeeHistoryError, InvalidTransactionError, Result, ToRpcResponseResult,
@@ -42,7 +42,7 @@ use crate::{
 };
 use alloy_chains::NamedChain;
 use alloy_consensus::{
-    Blob, BlockHeader, Transaction, TrieAccount, TxEip4844Variant, TxReceipt, Typed2718,
+    Blob, BlockHeader, Sealed, Transaction, TrieAccount, TxEip4844Variant, TxReceipt, Typed2718,
     transaction::{Recovered, SignerRecoverable},
 };
 use alloy_dyn_abi::TypedData;
@@ -109,8 +109,8 @@ use foundry_common::{
 };
 use foundry_evm_core::decode::RevertDecoder;
 use foundry_primitives::{
-    FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest, FoundryTxEnvelope,
-    FoundryTxReceipt, FoundryTypedTx,
+    DependencyWrapper, FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest,
+    FoundryTxEnvelope, FoundryTxReceipt, FoundryTypedTx,
 };
 use futures::{
     StreamExt, TryFutureExt,
@@ -2489,6 +2489,12 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthSendRawTransaction(tx) => {
                 self.send_raw_transaction(tx).await.to_rpc_result()
             }
+            EthRequest::AnvilSendDependencyWrapper(raw) => {
+                self.anvil_send_dependency_wrapper(raw).await.to_rpc_result()
+            }
+            EthRequest::AnvilGetDependencyProof(hash) => {
+                self.anvil_get_dependency_proof(hash).to_rpc_result()
+            }
             EthRequest::EthSendRawTransactionSync(tx, timeout_ms) => {
                 self.send_raw_transaction_sync(tx, timeout_ms).await.to_rpc_result()
             }
@@ -2882,13 +2888,34 @@ impl EthApi<FoundryNetwork> {
         Err(BlockchainError::NoSignerAvailable)
     }
 
+    async fn fork_frame_bytes(&self, fork: &ClientFork, hash: B256) -> Result<Bytes> {
+        let raw =
+            fork.raw_transaction_by_hash(hash).await?.ok_or(BlockchainError::DataUnavailable)?;
+        if raw.first() != Some(&foundry_primitives::FRAME_TX_TYPE_ID)
+            || alloy_primitives::keccak256(&raw) != hash
+        {
+            return Err(BlockchainError::DataUnavailable);
+        }
+        Ok(raw)
+    }
+
     async fn inner_raw_transaction(&self, hash: B256) -> Result<Option<Bytes>> {
         match self.pool.get_transaction(hash) {
             Some(tx) => Ok(Some(tx.transaction.encoded_2718().into())),
-            None => match self.backend.transaction_by_hash(hash).await? {
-                Some(tx) => encode_rpc_transaction(&tx).map(Some),
-                None => Ok(None),
-            },
+            None => {
+                if let Some(raw) = self.backend.raw_mined_transaction_by_hash(hash) {
+                    return Ok(Some(raw));
+                }
+                let Some(tx) = self.backend.transaction_by_hash(hash).await? else {
+                    return Ok(None);
+                };
+                if tx.ty() == foundry_primitives::FRAME_TX_TYPE_ID
+                    && let Some(fork) = self.get_fork()
+                {
+                    return self.fork_frame_bytes(&fork, hash).await.map(Some);
+                }
+                encode_rpc_transaction(&tx).map(Some)
+            }
         }
     }
 
@@ -3539,6 +3566,28 @@ impl EthApi<FoundryNetwork> {
     /// Sends a signed transaction with an ignored transaction condition.
     ///
     /// Handler for ETH RPC call: `eth_sendRawTransactionConditional`
+    /// Verifies an EIP-8288 mempool wrapper, records its evidence, and submits
+    /// its full transactions. Returns the hashes of all its transactions.
+    ///
+    /// Handler for RPC call: `anvil_sendDependencyWrapper`
+    pub async fn anvil_send_dependency_wrapper(&self, raw: Bytes) -> Result<Vec<TxHash>> {
+        let invalid = BlockchainError::InvalidTransactionRequest;
+        let wrapper = DependencyWrapper::decode(&raw).map_err(|err| invalid(err.to_string()))?;
+        let full = self.backend.dependencies().accept(&wrapper).map_err(invalid)?;
+        for tx in full {
+            let encoded = FoundryTxEnvelope::Frame(Sealed::new(tx)).encoded_2718();
+            self.send_raw_transaction(encoded.into()).await?;
+        }
+        Ok(wrapper.transactions.iter().map(|entry| entry.hash()).collect())
+    }
+
+    /// The EIP-8288 dependency proof of block `hash`; `None` without a backend.
+    ///
+    /// Handler for RPC call: `anvil_getDependencyProof`
+    pub fn anvil_get_dependency_proof(&self, hash: B256) -> Result<Option<BlockDependencyProof>> {
+        Ok(self.backend.dependencies().block(hash))
+    }
+
     pub async fn send_raw_transaction_conditional(
         &self,
         tx: Bytes,
@@ -4402,7 +4451,16 @@ impl EthApi<FoundryNetwork> {
                 "fork provider returned a non-full block for a full block request".to_string(),
             ));
         };
-        txs.iter().map(encode_rpc_transaction).collect()
+        let mut raw_transactions = Vec::with_capacity(txs.len());
+        for tx in txs {
+            let raw = if tx.ty() == foundry_primitives::FRAME_TX_TYPE_ID {
+                self.fork_frame_bytes(&fork, tx.tx_hash()).await?
+            } else {
+                encode_rpc_transaction(tx)?
+            };
+            raw_transactions.push(raw);
+        }
+        Ok(raw_transactions)
     }
 
     /// Returns RLP encoded raw block header.
@@ -5691,7 +5749,10 @@ impl EthApi<FoundryNetwork> {
         #[cfg(not(feature = "base"))]
         let base_markers = None;
 
-        let markers = if base_markers.is_some() {
+        let markers = if matches!(pending_transaction.transaction.as_ref(), FoundryTxEnvelope::Frame(frame) if frame.inner().uses_keyed_nonces())
+        {
+            Some((vec![], vec![pending_transaction.hash().to_vec()]))
+        } else if base_markers.is_some() {
             base_markers
         } else {
             self.tempo_nonce_markers(&pending_transaction).await?
@@ -5909,6 +5970,32 @@ impl EthApi<FoundryNetwork> {
             FoundryTxEnvelope::Celo(_) => self.backend.ensure_cip64_active(),
             FoundryTxEnvelope::Legacy(_) => Ok(()),
             FoundryTxEnvelope::Tempo(_) => self.backend.ensure_tempo_active(),
+            // EIP-8141 envelopes are self-authenticating, so reject a malformed
+            // one here rather than letting it reach the pool. Every submission
+            // path funnels through this function, so one check covers them all.
+            FoundryTxEnvelope::Frame(sealed) => {
+                self.backend.ensure_frame_transactions_supported()?;
+                let tx = sealed.inner();
+                tx.validate()
+                    .and_then(|()| tx.validate_signatures())
+                    .map_err(|err| BlockchainError::InvalidTransactionRequest(err.to_string()))?;
+                // EIP-8288 mempool limit on the deduplicated dependency list.
+                // Only leanSPHINCS is valid, so every dependency is a signature.
+                let deps = tx.dependencies().len();
+                if deps > foundry_primitives::dep::MAX_SIGS_PER_TX {
+                    return Err(BlockchainError::InvalidTransactionRequest(format!(
+                        "{deps} dependencies exceed MAX_SIGS_PER_TX"
+                    )));
+                }
+                if !self.backend.dependencies().admits(sealed.hash(), tx) {
+                    return Err(BlockchainError::InvalidTransactionRequest(
+                        "dependency transaction needs a verified EIP-8288 wrapper; send it with \
+                         anvil_sendDependencyWrapper"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 

@@ -2281,6 +2281,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         interp: &mut InterpreterFor<'_, '_, FEN>,
         message: &mut MessageFor<FEN>,
     ) -> Option<MessageResultFor<FEN>> {
+        if TypesFor::<FEN>::fixture_is_static(interp.host(), message.destination) {
+            message.caller_is_static = true;
+        }
         self.suspend_stepped();
         if self.start_inner_root(interp, message) {
             return None;

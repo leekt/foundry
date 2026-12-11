@@ -12,6 +12,7 @@ use alloy_consensus::{
     BlockHeader, Transaction, Typed2718,
     transaction::{Recovered, SignerRecoverable, TxHashRef},
 };
+use alloy_eips::Decodable2718;
 use alloy_network::{AnyRpcBlock, BlockResponse, TransactionResponse};
 use alloy_primitives::{Address, B256};
 use anvil_core::eth::transaction::{MaybeImpersonatedTransaction, TransactionInfo};
@@ -120,13 +121,26 @@ pub(crate) fn prepare_fork_transaction_replay(
                 )?;
                 return Ok(None);
             }
-            let transaction = FoundryTxEnvelope::try_from(source_transaction.clone())
-                .wrap_err_with(|| {
+            let transaction = if source_transaction.ty() == foundry_primitives::FRAME_TX_TYPE_ID {
+                let raw = replay.raw_frame_transactions.get(&source_index).ok_or_else(|| {
+                    eyre::eyre!(
+                        "missing canonical bytes for frame transaction {source_transaction_hash}"
+                    )
+                })?;
+                let envelope = FoundryTxEnvelope::decode_2718_exact(raw)?;
+                let FoundryTxEnvelope::Frame(frame) = &envelope else {
+                    eyre::bail!("expected a frame transaction at {source_transaction_hash}");
+                };
+                frame.inner().validate().and_then(|()| frame.inner().validate_signatures())?;
+                envelope
+            } else {
+                FoundryTxEnvelope::try_from(source_transaction.clone()).wrap_err_with(|| {
                     format!(
                         "failed to convert source transaction {source_transaction_hash} at index \
                          {source_index} in block {source_hash} ({source_number})"
                     )
-                })?;
+                })?
+            };
             eyre::ensure!(
                 transaction.tx_hash() == &source_transaction_hash,
                 "converted source transaction at index {source_index} in block {source_hash} \
@@ -294,7 +308,11 @@ mod tests {
     }
 
     fn replay_for(target_index: usize) -> ForkTransactionReplay {
-        ForkTransactionReplay { source_block: source_block(), target_index }
+        ForkTransactionReplay {
+            source_block: source_block(),
+            target_index,
+            raw_frame_transactions: Default::default(),
+        }
     }
 
     #[test]
@@ -328,8 +346,11 @@ mod tests {
             serde_json::from_value(transaction).unwrap(),
             serde_json::from_str(LEGACY_TX).unwrap(),
         ]);
-        let replay =
-            |target_index| ForkTransactionReplay { source_block: block.clone(), target_index };
+        let replay = |target_index| ForkTransactionReplay {
+            source_block: block.clone(),
+            target_index,
+            raw_frame_transactions: Default::default(),
+        };
         let prepared = prepare_fork_transaction_replay(replay(1), false, false).unwrap();
         assert_eq!(prepared.transactions.len(), 1);
         assert_eq!(prepared.transactions[0].source_index, 1);

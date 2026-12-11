@@ -2,6 +2,7 @@
 
 /// State database types.
 pub mod db;
+pub mod dependency;
 /// Execution environment.
 pub mod env;
 /// evm2 execution for every network family.

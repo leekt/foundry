@@ -5,14 +5,13 @@ use super::{
     TxPayload, eth_envelope_from_any_rpc, eth_tx, eth_tx_from_request, with_eip7702_delegations,
 };
 use crate::frame_tx;
+pub use crate::frame_tx::{EthEvmTypes, EthExt, EthTx};
 use alloy_consensus::transaction::Recovered;
 use alloy_network::{AnyRpcTransaction, Ethereum};
 use alloy_primitives::{Address, Bytes, U256, address};
 use alloy_rpc_types::TransactionRequest;
 use evm2::{
-    BaseEvmTypes, Evm, EvmTypes, ExecutionConfig, PrecompileError, Precompiles, SpecId, TxResult,
-    Version,
-    ethereum::TxEnvelope,
+    Evm, EvmTypes, ExecutionConfig, PrecompileError, Precompiles, SpecId, TxResult, Version,
     evm::precompile::{PrecompileOutput, PrecompileProvider},
     interpreter::{GasTracker, Message},
     precompiles::{MovePrecompileError, PrecompileHalt, PrecompileId, PrecompileResult},
@@ -52,19 +51,45 @@ impl FoundryEvmNetwork for EthEvmNetwork {
     type EvmFactory = EthEvmFactory;
 }
 
-impl FoundryExecutionHooks for BaseEvmTypes {}
+impl FoundryExecutionHooks for EthEvmTypes {
+    fn set_recovery_accesses(evm: &mut Evm<'_, Self>, accesses: frame_tx::RecoveryAccesses) {
+        evm.ext_mut().recovery_accesses = Some(accesses);
+    }
 
-impl FoundryTxConversion<Ethereum> for BaseEvmTypes {
+    fn set_ethereum_options(
+        block: &mut evm2::env::BlockEnv<Self>,
+        options: frame_tx::EthereumOptions,
+    ) {
+        block.ext = options;
+    }
+
+    fn set_frame_context(evm: &mut Evm<'_, Self>, context: Option<frame_tx::FrameContext>) -> bool {
+        evm.ext_mut().fixture = context.map(std::sync::Arc::new);
+        true
+    }
+
+    fn fixture_is_static(evm: &Evm<'_, Self>, target: Address) -> bool {
+        evm.ext().fixture.as_ref().is_some_and(|context| {
+            context
+                .tx
+                .frames
+                .get(context.tx.frameIndex as usize)
+                .is_some_and(|f| f.target == target && matches!(f.mode, 1 | 3))
+        })
+    }
+}
+
+impl FoundryTxConversion<Ethereum> for EthEvmTypes {
     fn evm_tx(
         envelope: alloy_consensus::TxEnvelope,
         sender: Address,
         _payload: TxPayload,
-    ) -> eyre::Result<Recovered<TxEnvelope>> {
-        Ok(Recovered::new_unchecked(eth_tx(envelope), sender))
+    ) -> eyre::Result<Recovered<EthTx>> {
+        Ok(Recovered::new_unchecked(EthTx::Ethereum(eth_tx(envelope)), sender))
     }
 
-    fn tx_from_request(request: TransactionRequest) -> eyre::Result<Recovered<TxEnvelope>> {
-        eth_tx_from_request(request)
+    fn tx_from_request(request: TransactionRequest) -> eyre::Result<Recovered<EthTx>> {
+        eth_tx_from_request(request).map(|tx| tx.map(EthTx::Ethereum))
     }
 
     fn envelope_from_any_rpc(tx: &AnyRpcTransaction) -> eyre::Result<alloy_consensus::TxEnvelope> {
@@ -73,7 +98,7 @@ impl FoundryTxConversion<Ethereum> for BaseEvmTypes {
 }
 
 impl FoundryEvmFactory for EthEvmFactory {
-    type Types = BaseEvmTypes;
+    type Types = EthEvmTypes;
 
     fn version(&self, spec: SpecId, chain_id: u64) -> Version {
         let mut version = Version::new(spec);
@@ -81,25 +106,39 @@ impl FoundryEvmFactory for EthEvmFactory {
         with_eip7702_delegations(version)
     }
 
-    fn execution_config(&self, spec: SpecId, version: Version) -> ExecutionConfig<BaseEvmTypes> {
-        frame_tx::execution_config(spec, version)
+    fn execution_config(&self, spec: SpecId, version: Version) -> ExecutionConfig<EthEvmTypes> {
+        frame_tx::execution_config::<false>(spec, version)
     }
 
-    fn tx_registry(&self, spec: SpecId) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
-        evm2::ethereum::ethereum_tx_registry(spec)
+    fn block_execution_config(
+        &self,
+        spec: SpecId,
+        version: Version,
+        block: &evm2::env::BlockEnv<EthEvmTypes>,
+    ) -> ExecutionConfig<EthEvmTypes> {
+        if block.ext.eip8298 && spec >= SpecId::PRAGUE && !self.celo {
+            frame_tx::execution_config::<true>(spec, version)
+        } else {
+            self.execution_config(spec, version)
+        }
+    }
+
+    fn tx_registry(&self, spec: SpecId) -> TxRegistry<EthEvmTypes, TxResult<EthEvmTypes>> {
+        frame_tx::registry(spec)
     }
 
     fn precompiles(
         &self,
-        env: &EvmEnv<BaseEvmTypes>,
-        _ext: &(),
-    ) -> Box<dyn PrecompileProvider<BaseEvmTypes>> {
+        env: &EvmEnv<EthEvmTypes>,
+        _ext: &EthExt,
+    ) -> Box<dyn PrecompileProvider<EthEvmTypes>> {
         let inner = Precompiles::base(env.spec);
         let p256 = bsc_p256(env.chain_id(), env.block.timestamp.saturating_to());
-        if !self.celo && p256.is_none() {
+        let eip8151 = env.block.ext.eip8151 && env.spec >= SpecId::PRAGUE && !self.celo;
+        if !self.celo && p256.is_none() && !eip8151 {
             return Box::new(inner);
         }
-        Box::new(EthPrecompiles { inner, celo: self.celo, p256 })
+        Box::new(EthPrecompiles { inner, celo: self.celo, p256, eip8151 })
     }
 
     fn with_networks(&self, networks: NetworkConfigs) -> Self {
@@ -110,13 +149,14 @@ impl FoundryEvmFactory for EthEvmFactory {
 /// Ethereum precompiles with network additions: Celo's transfer precompile and BSC's
 /// `P256VERIFY` rules.
 struct EthPrecompiles {
-    inner: Precompiles<BaseEvmTypes>,
+    eip8151: bool,
+    inner: Precompiles<EthEvmTypes>,
     celo: bool,
     /// BSC's `P256VERIFY`, see [`bsc_p256`].
     p256: Option<Option<bool>>,
 }
 
-impl PrecompileProvider<BaseEvmTypes> for EthPrecompiles {
+impl PrecompileProvider<EthEvmTypes> for EthPrecompiles {
     fn addresses(&self) -> Vec<Address> {
         let mut addresses = self.inner.addresses();
         if self.celo {
@@ -164,8 +204,8 @@ impl PrecompileProvider<BaseEvmTypes> for EthPrecompiles {
 
     fn execute(
         &mut self,
-        evm: &mut Evm<'_, BaseEvmTypes>,
-        message: &Message<BaseEvmTypes>,
+        evm: &mut Evm<'_, EthEvmTypes>,
+        message: &Message<EthEvmTypes>,
         gas: &mut GasTracker,
     ) -> Option<PrecompileResult> {
         let target = message.call_target;
@@ -183,7 +223,32 @@ impl PrecompileProvider<BaseEvmTypes> for EthPrecompiles {
                 }
             });
         }
-        self.inner.execute(evm, message, gas)
+        let output = self.inner.execute(evm, message, gas)?;
+        if self.eip8151 && target == crate::precompiles::EC_RECOVER {
+            return Some(output.and_then(|output| {
+                if output.bytes().len() != 32 {
+                    return Ok(output);
+                }
+                let address = Address::from_slice(&output.bytes()[12..]);
+                gas.spend(200)?;
+                let skip_cold = gas.remaining() < 2900;
+                let account =
+                    evm2::interpreter::Host::load_account(evm, &address, true, skip_cold)?;
+                if account.is_cold {
+                    gas.spend(2900)?;
+                }
+                if let Some(accesses) = &evm.ext().recovery_accesses {
+                    accesses.lock().insert(address);
+                }
+                let code = account.code.original_byte_slice();
+                if code.is_empty() || (code.len() == 23 && code.starts_with(&[0xef, 1, 0])) {
+                    Ok(output)
+                } else {
+                    Ok(PrecompileOutput::new(Bytes::new()))
+                }
+            }));
+        }
+        Some(output)
     }
 }
 
@@ -246,12 +311,17 @@ mod tests {
     };
 
     fn ids(factory: EthEvmFactory, spec: SpecId, chain_id: u64, timestamp: u64) -> Vec<Address> {
-        let block = evm2::env::BlockEnv::<BaseEvmTypes> {
+        let block = evm2::env::BlockEnv::<EthEvmTypes> {
             timestamp: U256::from(timestamp),
             ..Default::default()
         };
         let env = EvmEnv::new(spec, factory.version(spec, chain_id), block);
-        factory.precompiles(&env, &()).precompile_ids().into_iter().map(|(a, _)| a).collect()
+        factory
+            .precompiles(&env, &EthExt::default())
+            .precompile_ids()
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect()
     }
 
     #[test]
@@ -284,7 +354,7 @@ mod tests {
 
         for (to, value) in [(recipient, 0), (recipient, 3), (from, 3)] {
             let checkpoint = evm.state().checkpoint();
-            let mut message = Message::<BaseEvmTypes> {
+            let mut message = Message::<EthEvmTypes> {
                 destination: CELO_TRANSFER_ADDRESS,
                 call_target: CELO_TRANSFER_ADDRESS,
                 code_address: CELO_TRANSFER_ADDRESS,
@@ -324,7 +394,7 @@ mod tests {
         for (kind, caller_is_static) in
             [(MessageKind::StaticCall, false), (MessageKind::Call, true)]
         {
-            let mut message = Message::<BaseEvmTypes> {
+            let mut message = Message::<EthEvmTypes> {
                 kind,
                 caller_is_static,
                 destination: CELO_TRANSFER_ADDRESS,

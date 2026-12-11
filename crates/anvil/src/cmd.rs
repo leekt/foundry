@@ -329,6 +329,8 @@ impl NodeArgs {
             .with_gas_limit(self.evm.gas_limit)
             .disable_block_gas_limit(self.evm.disable_block_gas_limit)
             .enable_tx_gas_limit(self.evm.enable_tx_gas_limit)
+            .enable_eip8151(self.evm.enable_eip8151)
+            .enable_eip8298(self.evm.enable_eip8298)
             .with_gas_price(self.evm.gas_price)
             .with_hardfork(hardfork)
             .with_blocktime(self.block_time)
@@ -395,12 +397,14 @@ impl NodeArgs {
             .with_tempo_consensus_seed(self.tempo_consensus_seed)
             .with_disable_default_create2_deployer(self.evm.disable_default_create2_deployer)
             .with_disable_pool_balance_checks(self.evm.disable_pool_balance_checks)
+            .with_frame_transactions(self.evm.enable_frame_transactions)
             .with_slots_in_an_epoch(self.slots_in_an_epoch)
             .with_memory_limit(self.evm.memory_limit)
             .with_cache_path(self.cache_path)
             .with_funded_accounts(funded_accounts);
         #[cfg(feature = "base")]
         let config = config.with_base_activation_admin(base_activation_admin);
+        config.validate_eip8151_profile()?;
         Ok(config)
     }
 
@@ -712,6 +716,22 @@ pub struct AnvilEvmArgs {
     /// transaction's gas limit includes.
     #[arg(long, visible_alias = "tx-gas-limit", help_heading = "Environment config")]
     pub enable_tx_gas_limit: bool,
+
+    /// Enable experimental EIP-8151 account-code restricted ECRecover.
+    ///
+    /// Requires Prague or later and the canonical Ethereum execution profile.
+    #[arg(long, help_heading = "Environment config")]
+    pub enable_eip8151: bool,
+
+    /// Enable experimental EIP-8298 SETCODEFROM (opcode 0xA7).
+    ///
+    /// Requires Prague or later and the canonical Ethereum execution profile.
+    #[arg(long, help_heading = "Environment config")]
+    pub enable_eip8298: bool,
+
+    /// Enable the experimental EIP-8141 Frame transaction profile.
+    #[arg(long, help_heading = "Environment config")]
+    pub enable_frame_transactions: bool,
 
     /// EIP-170: Contract code size limit in bytes. Useful to increase this because of tests. To
     /// disable entirely, use `--disable-code-size-limit`. By default, it is 0x6000 (~25kb).
@@ -1597,6 +1617,41 @@ mod tests {
         // Also test the alias
         let args: NodeArgs = NodeArgs::parse_from(["anvil", "--tx-gas-limit"]);
         assert!(args.evm.enable_tx_gas_limit);
+    }
+
+    #[test]
+    fn can_parse_enable_frame_transactions() {
+        let args: NodeArgs = NodeArgs::parse_from(["anvil", "--enable-frame-transactions"]);
+        assert!(args.evm.enable_frame_transactions);
+    }
+
+    #[test]
+    fn can_parse_enable_eip8151() {
+        let args: NodeArgs = NodeArgs::parse_from(["anvil"]);
+        assert!(!args.evm.enable_eip8151);
+        assert!(!args.into_node_config().unwrap().enable_eip8151);
+
+        let args: NodeArgs = NodeArgs::parse_from(["anvil", "--enable-eip8151"]);
+        assert!(args.evm.enable_eip8151);
+        assert!(args.into_node_config().unwrap().enable_eip8151);
+
+        let args = NodeArgs::parse_from(["anvil", "--enable-eip8151", "--network", "tempo"]);
+        let err = args.into_node_config().unwrap_err();
+        assert!(err.to_string().contains("active profile is `tempo`"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn can_parse_enable_eip8298() {
+        let args: NodeArgs = NodeArgs::parse_from(["anvil"]);
+        assert!(!args.into_node_config().unwrap().enable_eip8298);
+
+        let args: NodeArgs = NodeArgs::parse_from(["anvil", "--enable-eip8298"]);
+        assert!(args.evm.enable_eip8298);
+        assert!(args.into_node_config().unwrap().enable_eip8298);
+
+        let args = NodeArgs::parse_from(["anvil", "--enable-eip8298", "--network", "tempo"]);
+        let err = args.into_node_config().unwrap_err();
+        assert!(err.to_string().contains("active profile is `tempo`"), "unexpected error: {err}");
     }
 
     #[test]

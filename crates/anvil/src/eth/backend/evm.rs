@@ -96,6 +96,8 @@ pub(crate) use with_evm_network;
 pub struct ResultExt {
     /// Whether an OP-stack deposit failed and kept only its mint and nonce bump.
     pub failed_deposit: bool,
+    /// Native type-6 receipt data.
+    pub frame: Option<foundry_evm_core::frame_tx::FrameOutcome>,
     /// Number of committed call phases of an included signed Base EIP-8130 transaction.
     pub eip8130_committed_phases: Option<u64>,
     /// Gas charged for fees, receipts and block totals; see
@@ -198,6 +200,15 @@ pub trait AnvilEvmNetwork: FoundryEvmNetwork {
         decode_envelope::<Self>(tx)
     }
 
+    /// Converts a native frame transaction on a supporting execution family.
+    fn frame_tx(
+        _tx: &foundry_primitives::TxFrame,
+    ) -> Result<Recovered<TxFor<Self>>, BlockchainError> {
+        Err(BlockchainError::InvalidTransactionRequest(
+            "frame transactions require an Ethereum EVM".into(),
+        ))
+    }
+
     /// Returns the factory configured by `opts`.
     fn factory(_opts: &EvmOptions) -> EvmFactoryFor<Self> {
         Default::default()
@@ -298,6 +309,15 @@ fn override_authorities(tx: &mut evm2::ethereum::LazyTxEip7702, overrides: &[(us
 }
 
 impl AnvilEvmNetwork for EthEvmNetwork {
+    fn frame_tx(
+        tx: &foundry_primitives::TxFrame,
+    ) -> Result<Recovered<TxFor<Self>>, BlockchainError> {
+        Ok(Recovered::new_unchecked(
+            foundry_evm_core::evm::EthTx::Frame(Box::new(tx.clone())),
+            tx.sender,
+        ))
+    }
+
     fn transaction_envelope(
         tx: &FoundryTxEnvelope,
     ) -> Result<TxEnvelopeFor<Self>, BlockchainError> {
@@ -313,10 +333,11 @@ impl AnvilEvmNetwork for EthEvmNetwork {
     }
 
     fn apply_authority_overrides(
-        tx: &mut evm2::ethereum::TxEnvelope,
+        tx: &mut foundry_evm_core::evm::EthTx,
         overrides: &[(usize, Address)],
     ) {
-        if let evm2::ethereum::TxEnvelope::Eip7702(tx) = tx {
+        if let foundry_evm_core::evm::EthTx::Ethereum(evm2::ethereum::TxEnvelope::Eip7702(tx)) = tx
+        {
             override_authorities(tx, overrides);
         }
     }
@@ -472,6 +493,8 @@ pub struct PrecompileInput<'a> {
 /// Everything besides the environment that configures an Anvil EVM.
 #[derive(Clone)]
 pub struct EvmOptions {
+    /// Paid EIP-8151 raw account reads collected by eth_createAccessList.
+    pub recovery_accesses: Option<foundry_evm_core::frame_tx::RecoveryAccesses>,
     /// Executed hardfork.
     pub hardfork: FoundryHardfork,
     /// Whether Celo's transfer precompile is installed.
@@ -505,6 +528,7 @@ impl Default for EvmOptions {
     fn default() -> Self {
         Self {
             hardfork: FoundryHardfork::Ethereum(Default::default()),
+            recovery_accesses: None,
             celo_transfer: false,
             precompile_factory: None,
             cheats: None,
@@ -595,9 +619,23 @@ pub fn build_evm<'a, N: AnvilEvmNetwork>(
     let spec = N::spec(opts.hardfork);
     let factory = N::factory(opts);
     let version = version::<N>(&factory, spec, env);
-    let net_env = foundry_evm_core::evm::EvmEnv::new(spec, version, block_env::<TypesFor<N>>(env));
+    let mut block = block_env::<TypesFor<N>>(env);
+    <TypesFor<N> as foundry_evm_core::evm::FoundryExecutionHooks>::set_ethereum_options(
+        &mut block,
+        foundry_evm_core::frame_tx::EthereumOptions {
+            eip8151: env.cfg_env.enable_eip8151,
+            eip8298: env.cfg_env.enable_eip8298,
+        },
+    );
+    let net_env = foundry_evm_core::evm::EvmEnv::new(spec, version, block);
     let db = EvmDb::new(db, env.cfg_env.spec, opts.fork_source_chain_id);
     let mut evm = factory.new_evm(db, net_env);
+    if let Some(accesses) = &opts.recovery_accesses {
+        <TypesFor<N> as foundry_evm_core::evm::FoundryExecutionHooks>::set_recovery_accesses(
+            &mut evm,
+            accesses.clone(),
+        );
+    }
     let inner = factory.precompiles(&net_env, evm.ext());
     let mut precompiles = AnvilPrecompiles::new(inner, opts);
     let PrecompileOverrides { moves, code } = &opts.precompile_overrides;
@@ -620,6 +658,9 @@ pub fn evm_tx<N: AnvilEvmNetwork>(
     payload: TxPayload,
     cheats: Option<&CheatsManager>,
 ) -> Result<Recovered<TxFor<N>>, BlockchainError> {
+    if let FoundryTxEnvelope::Frame(frame) = tx {
+        return N::frame_tx(frame.inner());
+    }
     let envelope = N::transaction_envelope(tx)?;
     let mut evm_tx = TypesFor::<N>::evm_tx(envelope, sender, payload)
         .map_err(|err| BlockchainError::Message(err.to_string()))?;
@@ -724,6 +765,7 @@ impl<I> MonadInspector for I {}
 /// Converts a family result into a network-neutral one.
 pub fn exec_result<N: AnvilEvmNetwork>(result: TxResult<TypesFor<N>>) -> ExecResult {
     let ext = ResultExt {
+        frame: result.ext.frame_outcome().cloned(),
         failed_deposit: result.ext.is_failed_deposit(),
         eip8130_committed_phases: result.ext.eip8130_committed_phases(),
         charged_gas: N::charged_gas(&result),

@@ -41,8 +41,8 @@ use foundry_evm_core::{
         FoundryExecutionHooks, FoundryTxConversion, PersistentWrite, Replay, TxEnvelopeFor,
         TxPayload, TypesFor, evm_env,
     },
+    frame_tx::FrameContext,
 };
-use foundry_evm_core::frame_tx::{FrameContext, set_frame_context};
 use foundry_evm_traces::TraceRequirements;
 use itertools::Itertools;
 use std::{
@@ -637,19 +637,26 @@ impl Cheatcode for chainIdCall {
 }
 
 impl Cheatcode for setFrameTxCall {
-    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, _ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
-        set_frame_context(Some(FrameContext {
-            tx: self.frameTx.clone(),
-            legacy_nonce: self.frameTx.nonce,
-            nonce_keys: Vec::new(),
-        }));
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        ensure!(
+            TypesFor::<FEN>::set_frame_context(
+                ccx.evm,
+                Some(FrameContext {
+                    tx: self.frameTx.clone(),
+                    max_cost: None,
+                    legacy_nonce: self.frameTx.nonce,
+                    nonce_keys: Vec::new(),
+                })
+            ),
+            "frame transactions require an Ethereum EVM"
+        );
         Ok(Default::default())
     }
 }
 
 impl Cheatcode for clearFrameTxCall {
-    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, _ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
-        set_frame_context(None);
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        TypesFor::<FEN>::set_frame_context(ccx.evm, None);
         Ok(Default::default())
     }
 }
@@ -2719,10 +2726,11 @@ mod tests {
         let new_value = B256::from(U256::from(1));
         slot_info.decode_values(B256::ZERO, new_value);
         let diffs = AccountStateDiffs {
-            state_diff: BTreeMap::from([(
-                B256::ZERO,
-                SlotStateDiff { previous_value: B256::ZERO, new_value, slot_info: Some(slot_info) },
-            )]),
+            state_diff: BTreeMap::from([(B256::ZERO, SlotStateDiff {
+                previous_value: B256::ZERO,
+                new_value,
+                slot_info: Some(slot_info),
+            })]),
             ..Default::default()
         };
 

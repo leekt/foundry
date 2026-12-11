@@ -128,6 +128,16 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
         ExecutionConfig::for_spec_and_version(spec, version)
     }
 
+    /// Returns the dispatch tables for a block with network-specific execution rules.
+    fn block_execution_config(
+        &self,
+        spec: SpecOf<Self>,
+        version: Version,
+        _block: &BlockEnv<Self::Types>,
+    ) -> ExecutionConfig<Self::Types> {
+        self.execution_config(spec, version)
+    }
+
     /// Returns the transaction handler registry for `spec`.
     fn tx_registry(&self, spec: SpecOf<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>>;
 
@@ -205,7 +215,7 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
         let precompiles = self.precompiles(&env, &ext);
         let EvmEnv { spec, version, block, initial_call_depth } = env;
         let mut evm = Evm::new_with_execution_config_and_ext(
-            self.execution_config(spec, version),
+            self.block_execution_config(spec, version, &block),
             spec,
             block,
             self.tx_registry(spec),
@@ -242,7 +252,7 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
         let precompiles = self.precompiles(&EvmEnv::new(spec, version, block), evm.ext());
         evm.set_block_and_execution_config(
             block,
-            self.execution_config(spec, version),
+            self.block_execution_config(spec, version, &block),
             spec,
             self.tx_registry(spec),
             precompiles,

@@ -151,12 +151,21 @@ pub(crate) fn build_receipt(
     logs: Vec<Log>,
     cumulative_gas_used: u64,
     eip8130_committed_phases: Option<u64>,
+    frame: Option<foundry_evm_core::frame_tx::FrameOutcome>,
 ) -> FoundryReceiptEnvelope {
     #[cfg(not(feature = "base"))]
     let _ = eip8130_committed_phases;
     let receipt =
         Receipt { status: Eip658Value::Eip658(success), cumulative_gas_used, logs }.with_bloom();
     match tx_type {
+        FoundryTxType::Frame => {
+            let frame = frame.expect("type-6 handler emits frame receipts");
+            FoundryReceiptEnvelope::from_frame_parts(
+                cumulative_gas_used,
+                frame.payer,
+                frame.receipts,
+            )
+        }
         FoundryTxType::Legacy => FoundryReceiptEnvelope::Legacy(receipt),
         FoundryTxType::Eip2930 => FoundryReceiptEnvelope::Eip2930(receipt),
         FoundryTxType::Eip1559 => FoundryReceiptEnvelope::Eip1559(receipt),
@@ -483,8 +492,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         }
         result.ext.console_log = self.inspector.log_collector.is_some();
 
+        if let Some(tracer) = &mut self.inspector.tracer {
+            crate::mem::inspector::finish_frame_trace(tracer, result.ext.frame.as_ref());
+        }
         let gas_used = result.ext.charged_gas;
-        self.gas_used += gas_used;
+        // Frame transaction refunds reduce the payer's bill but do not free block gas (EIP-7778).
+        self.gas_used += result.ext.frame.as_ref().map_or(gas_used, |frame| frame.block_gas);
         self.block_regular_gas_used += result.execution_gas_spent();
         self.block_state_gas_used += result.state_gas_spent();
         if self.is_cancun {
@@ -507,6 +520,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 mem::take(&mut result.logs),
                 self.gas_used,
                 result.ext.eip8130_committed_phases.take(),
+                result.ext.frame.take(),
             )
         };
         #[cfg(not(any(feature = "base", feature = "optimism")))]
@@ -516,6 +530,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             mem::take(&mut result.logs),
             self.gas_used,
             result.ext.eip8130_committed_phases.take(),
+            result.ext.frame.take(),
         );
         self.receipts.push(receipt);
 
@@ -662,6 +677,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
             let transaction = pending.transaction.as_ref();
             let state_nonce = match transaction {
+                FoundryTxEnvelope::Frame(frame) if frame.inner().uses_keyed_nonces() => None,
                 FoundryTxEnvelope::Tempo(tx) if tx.tx().nonce_key == U256::MAX => None,
                 FoundryTxEnvelope::Tempo(tx) if !tx.tx().nonce_key.is_zero() => {
                     let slot = NonceManager::new().nonces[sender][tx.tx().nonce_key].slot();
@@ -765,6 +781,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 Ok(result) => {
                     if gas_config.is_cancun {
                         blob_gas_used = blob_gas_used.saturating_add(declared_blob_gas);
+                    }
+                    if let Some(tracer) = &mut self.inspector.tracer {
+                        crate::mem::inspector::finish_frame_trace(
+                            tracer,
+                            result.ext.frame.as_ref(),
+                        );
                     }
                     let gas_used = result.ext.charged_gas;
                     if result.stop.is_out_of_gas() {
@@ -1066,10 +1088,11 @@ mod tests {
         requests.push_request_with_type(WITHDRAWAL_REQUEST_TYPE, [0xaa]);
         requests.push_request_with_type(CONSOLIDATION_REQUEST_TYPE, [0xbb]);
 
-        assert_eq!(
-            requests.iter().map(|request| request[0]).collect::<Vec<_>>(),
-            [DEPOSIT_REQUEST_TYPE, WITHDRAWAL_REQUEST_TYPE, CONSOLIDATION_REQUEST_TYPE]
-        );
+        assert_eq!(requests.iter().map(|request| request[0]).collect::<Vec<_>>(), [
+            DEPOSIT_REQUEST_TYPE,
+            WITHDRAWAL_REQUEST_TYPE,
+            CONSOLIDATION_REQUEST_TYPE
+        ]);
     }
 
     #[test]
@@ -1109,15 +1132,12 @@ mod tests {
             100,
             8191 * 2 + 5,
         );
-        assert_eq!(
-            accounts,
-            [
-                HISTORY_STORAGE_ADDRESS,
-                BEACON_ROOTS_ADDRESS,
-                WITHDRAWAL_REQUEST_ADDRESS,
-                CONSOLIDATION_REQUEST_ADDRESS,
-            ]
-        );
+        assert_eq!(accounts, [
+            HISTORY_STORAGE_ADDRESS,
+            BEACON_ROOTS_ADDRESS,
+            WITHDRAWAL_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS,
+        ]);
         let mut expected = vec![
             (HISTORY_STORAGE_ADDRESS, U256::from(99)),
             (BEACON_ROOTS_ADDRESS, U256::from(5)),

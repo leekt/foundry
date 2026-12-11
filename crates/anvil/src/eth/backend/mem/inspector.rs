@@ -18,6 +18,23 @@ use foundry_evm_core::{
 use foundry_evm_traces::{CallTraceDecoder, SparsedTraceArena, render_trace_arena_inner};
 use std::sync::Arc;
 
+/// Fills the implicit parent of the frame messages recorded at depth one by evm2.
+pub(crate) fn finish_frame_trace(
+    tracer: &mut TracingInspector,
+    frame: Option<&foundry_evm_core::frame_tx::FrameOutcome>,
+) {
+    let Some(frame) = frame else {
+        return;
+    };
+    let root = &mut tracer.traces_mut().nodes_mut()[0].trace;
+    root.caller = frame.sender;
+    root.address = frame.sender;
+    root.success = true;
+    root.status = Some(InstrStop::Return);
+    root.gas_limit = frame.gas_limit;
+    root.gas_used = frame.charged_gas;
+}
+
 /// The [`evm2::Inspector`] used when transacting in the evm.
 #[derive(Clone, Debug, Default)]
 pub struct AnvilInspector {

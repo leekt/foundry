@@ -47,6 +47,13 @@ use url::Url;
 /// [`Fork`] is pinned to the exact block observed during resolution.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvmOpts {
+    /// Enables experimental EIP-8151 code-restricted recovery on Ethereum.
+    #[serde(default)]
+    pub enable_eip8151: bool,
+    /// Enables experimental EIP-8298 code adoption on Ethereum.
+    #[serde(default)]
+    pub enable_eip8298: bool,
+
     /// The EVM environment configuration.
     #[serde(flatten)]
     pub env: Env,
@@ -325,6 +332,8 @@ impl ForkContext {
 impl Default for EvmOpts {
     fn default() -> Self {
         Self {
+            enable_eip8151: false,
+            enable_eip8298: false,
             env: Env::default(),
             fork_url: None,
             fork_block_number: None,
@@ -1121,6 +1130,10 @@ impl EvmOpts {
             self.version(EvmFactoryFor::<FEN>::default().version(spec, chain_id)),
             block_env_from_header::<TypesFor<FEN>>(block.header()),
         );
+        <TypesFor<FEN> as crate::evm::FoundryExecutionHooks>::set_ethereum_options(
+            &mut evm_env.block,
+            self.ethereum_options(),
+        );
         apply_chain_and_block_specific_env_changes_for_chain::<N, _>(
             &mut evm_env,
             block,
@@ -1145,11 +1158,23 @@ impl EvmOpts {
             gas_limit: U256::from(self.gas_limit()),
             ..Default::default()
         };
+        let mut block = block;
+        <TypesFor<FEN> as crate::evm::FoundryExecutionHooks>::set_ethereum_options(
+            &mut block,
+            self.ethereum_options(),
+        );
         EvmEnv::new(
             spec,
             self.version(EvmFactoryFor::<FEN>::default().version(spec, chain_id)),
             block,
         )
+    }
+
+    fn ethereum_options(&self) -> crate::frame_tx::EthereumOptions {
+        crate::frame_tx::EthereumOptions {
+            eip8151: self.enable_eip8151 && !self.networks.is_celo(),
+            eip8298: self.enable_eip8298 && !self.networks.is_celo(),
+        }
     }
 
     /// Returns the transaction defaults with gas price and chain ID from a stable fork snapshot.

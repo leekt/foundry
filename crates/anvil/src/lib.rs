@@ -59,6 +59,7 @@ mod error;
 pub mod eth;
 /// Evm related abstractions
 pub mod evm;
+pub use eth::backend::dependency::{BlockDependencyProof, DependencyBackend};
 pub use evm::PrecompileFactory;
 
 /// support for polling filters
@@ -170,6 +171,10 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
         None
     };
     let tempo_epoch_length_fallback_warning = backend.tempo_epoch_length_fallback_warning().await;
+    backend
+        .apply_frame_transaction_activation()
+        .await
+        .wrap_err("failed to apply EIP-8141 activation")?;
 
     backend.commit_startup_fork_cache();
     let backend = Arc::new(backend);

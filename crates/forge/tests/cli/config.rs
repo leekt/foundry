@@ -122,6 +122,8 @@ build_info = false
 isolate = true
 disable_block_gas_limit = false
 enable_tx_gas_limit = false
+enable_eip8151 = false
+enable_eip8298 = false
 unchecked_cheatcode_artifacts = false
 decode_external_storage = false
 create2_library_salt = "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -464,6 +466,8 @@ fn can_extract_config_values(prj: _, cmd: _) {
         block_gas_limit: Some(100u64.into()),
         disable_block_gas_limit: false,
         enable_tx_gas_limit: false,
+        enable_eip8151: false,
+        enable_eip8298: false,
         memory_limit: 1 << 27,
         eth_rpc_url: Some("localhost".to_string()),
         eth_rpc_accept_invalid_certs: false,
@@ -2656,6 +2660,8 @@ fn test_default_config(prj: _, cmd: _) {
   "isolate": true,
   "disable_block_gas_limit": false,
   "enable_tx_gas_limit": false,
+  "enable_eip8151": false,
+  "enable_eip8298": false,
   "unchecked_cheatcode_artifacts": false,
   "decode_external_storage": false,
   "create2_library_salt": "0x0000000000000000000000000000000000000000000000000000000000000000",

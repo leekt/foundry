@@ -1,45 +1,233 @@
 //! Frame transaction introspection and approval instructions for Ethereum on evm2.
 
-use crate::{abi::Vm, edgecov};
-use alloy_primitives::{B256, U256, keccak256};
+use crate::{
+    abi::Vm,
+    edgecov,
+    evm::{FoundryEvmExt, FoundryTxResultExt, SendableExt},
+};
+use alloy_consensus::Typed2718;
+use alloy_primitives::{Address, B256, U256, keccak256};
 use evm2::{
-    BaseEvmTypes, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, Version,
+    BaseEvmConfigSelector, Evm, EvmConfig, EvmTypesHost, ExecutionConfig, OpcodeConfig, SpecId,
+    Version, ethereum,
     interpreter::{InstrStop, Result, Word, private::GasInstructionCx},
+    registry::{TxRegistry, handler},
 };
 use evm2_macros::instruction;
-use std::{cell::RefCell, rc::Rc};
+use foundry_primitives::{FrameReceipt, TxFrame};
+use std::sync::Arc;
+
+mod adoption;
+mod execute;
+#[cfg(test)]
+mod tests;
+
+/// Type family used by the Ethereum execution factory.
+#[derive(Clone, Copy, Debug)]
+pub struct EthEvmTypes;
+impl EvmTypesHost for EthEvmTypes {
+    type ConfigSelector = BaseEvmConfigSelector;
+    type SpecId = SpecId;
+    type Tx = EthTx;
+    type EvmExt = EthExt;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = ();
+    type TxResultExt = Option<FrameOutcome>;
+    type BlockEnvExt = EthereumOptions;
+    type Host<'a> = Evm<'a, Self>;
+}
+
+/// Optional experimental rules on the canonical Ethereum network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EthereumOptions {
+    /// Restrict ECRecover to eligible account code.
+    pub eip8151: bool,
+    /// Enable deferred code adoption through SETCODEFROM.
+    pub eip8298: bool,
+}
+
+/// Native transaction types accepted by the Ethereum engine.
+#[derive(Clone, Debug)]
+pub enum EthTx {
+    Ethereum(ethereum::TxEnvelope),
+    Frame(Box<TxFrame>),
+}
+
+impl Typed2718 for EthTx {
+    fn ty(&self) -> u8 {
+        match self {
+            Self::Ethereum(tx) => tx.ty(),
+            Self::Frame(tx) => tx.ty(),
+        }
+    }
+}
+
+impl EthTx {
+    fn transaction(&self) -> &dyn alloy_consensus::Transaction {
+        match self {
+            Self::Ethereum(tx) => tx,
+            Self::Frame(tx) => tx.as_ref(),
+        }
+    }
+
+    fn ethereum(&self) -> Option<&ethereum::TxEnvelope> {
+        match self {
+            Self::Ethereum(tx) => Some(tx),
+            Self::Frame(_) => None,
+        }
+    }
+}
+
+impl alloy_consensus::Transaction for EthTx {
+    fn chain_id(&self) -> Option<u64> {
+        self.transaction().chain_id()
+    }
+
+    fn nonce(&self) -> u64 {
+        self.transaction().nonce()
+    }
+
+    fn gas_limit(&self) -> u64 {
+        self.transaction().gas_limit()
+    }
+
+    fn gas_price(&self) -> Option<u128> {
+        self.transaction().gas_price()
+    }
+
+    fn max_fee_per_gas(&self) -> u128 {
+        self.transaction().max_fee_per_gas()
+    }
+
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        self.transaction().max_priority_fee_per_gas()
+    }
+
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        self.transaction().max_fee_per_blob_gas()
+    }
+
+    fn priority_fee_or_price(&self) -> u128 {
+        self.transaction().priority_fee_or_price()
+    }
+
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        self.transaction().effective_gas_price(base_fee)
+    }
+
+    fn is_dynamic_fee(&self) -> bool {
+        self.transaction().is_dynamic_fee()
+    }
+
+    fn kind(&self) -> alloy_primitives::TxKind {
+        self.transaction().kind()
+    }
+
+    fn is_create(&self) -> bool {
+        self.transaction().is_create()
+    }
+
+    fn value(&self) -> U256 {
+        self.transaction().value()
+    }
+
+    fn input(&self) -> &alloy_primitives::Bytes {
+        self.transaction().input()
+    }
+
+    fn access_list(&self) -> Option<&alloy_eips::eip2930::AccessList> {
+        self.transaction().access_list()
+    }
+
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        self.transaction().blob_versioned_hashes()
+    }
+
+    fn authorization_list(&self) -> Option<&[alloy_eips::eip7702::SignedAuthorization]> {
+        self.transaction().authorization_list()
+    }
+}
+
+/// Frame receipts and the gas charged and counted toward the block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameOutcome {
+    pub sender: Address,
+    pub gas_limit: u64,
+    pub payer: Address,
+    pub receipts: Vec<FrameReceipt>,
+    pub charged_gas: u64,
+    pub block_gas: u64,
+}
+
+impl FoundryTxResultExt for Option<FrameOutcome> {
+    fn frame_outcome(&self) -> Option<&FrameOutcome> {
+        self.as_ref()
+    }
+}
+
+/// Accounts whose raw code EIP-8151 inspected while deriving an access list.
+pub type RecoveryAccesses = Arc<parking_lot::Mutex<std::collections::BTreeSet<Address>>>;
+
+/// Context held by one EVM instance. Forge contexts survive nested calls.
+#[derive(Clone, Debug, Default)]
+pub struct EthExt {
+    pub(crate) fixture: Option<Arc<FrameContext>>,
+    runtime: Option<Arc<FrameContext>>,
+    pending_codes: adoption::PendingCodes,
+    pub(crate) recovery_accesses: Option<RecoveryAccesses>,
+}
+
+// SAFETY: Frame contexts are immutable. Deferred code uses owned bytecode and account data,
+// and the access-list collector is protected by a mutex.
+unsafe impl SendableExt for EthExt {}
+impl FoundryEvmExt<EthTx> for EthExt {}
+
+pub(crate) fn registry(spec: SpecId) -> TxRegistry<EthEvmTypes, evm2::TxResult<EthEvmTypes>> {
+    let mut registry: TxRegistry<EthEvmTypes, _> = TxRegistry::new();
+    macro_rules! register {
+        ($id:literal, $spec:ident, $variant:ident, $module:ident) => {
+            if spec >= SpecId::$spec {
+                registry.register($id, |tx| tx.ethereum()?.$variant(), handler(
+                    ethereum::$module::prepare_with_hooks::<EthEvmTypes,adoption::EthereumHooks>,
+                    ethereum::$module::execute_prepared::<EthEvmTypes,adoption::EthereumHooks>));
+            }
+        };
+    }
+    register!(0, FRONTIER, as_legacy, legacy);
+    register!(1, BERLIN, as_eip2930, eip2930);
+    register!(2, LONDON, as_eip1559, eip1559);
+    register!(3, CANCUN, as_eip4844, eip4844);
+    register!(4, PRAGUE, as_eip7702, eip7702);
+    if spec < SpecId::AMSTERDAM {
+        registry.register(
+            foundry_primitives::FRAME_TX_TYPE_ID,
+            |tx| match tx {
+                EthTx::Frame(frame) => Some(frame.as_ref()),
+                _ => None,
+            },
+            handler(execute::prepare, execute::run),
+        );
+    }
+    registry
+}
 
 /// Immutable context shared by the instructions in one frame.
 #[derive(Debug)]
 pub struct FrameContext {
     pub tx: Vm::FrameTx,
+    pub max_cost: Option<U256>,
     pub legacy_nonce: u64,
     pub nonce_keys: Vec<U256>,
 }
 
-thread_local! {
-    static ACTIVE: RefCell<Option<Rc<FrameContext>>> = const { RefCell::new(None) };
-}
-
-/// Replaces the context installed by a Forge fixture.
-pub fn set_frame_context(context: Option<FrameContext>) {
-    ACTIVE.set(context.map(Rc::new));
-}
-
-/// Runs a frame synchronously, restoring its caller's context on return or unwind.
-pub fn with_frame_context<R>(context: FrameContext, run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Rc<FrameContext>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE.set(self.0.take());
-        }
-    }
-    let _restore = Restore(ACTIVE.replace(Some(Rc::new(context))));
-    run()
-}
-
-fn active() -> Result<Rc<FrameContext>> {
-    ACTIVE.with_borrow(Clone::clone).ok_or(InstrStop::OpcodeNotFound)
+fn active(evm: &Evm<'_, EthEvmTypes>) -> Result<Arc<FrameContext>> {
+    evm.ext()
+        .runtime
+        .as_ref()
+        .or(evm.ext().fixture.as_ref())
+        .cloned()
+        .ok_or(InstrStop::OpcodeNotFound)
 }
 
 fn entry<T>(items: &[T], index: Word) -> Result<&T> {
@@ -50,9 +238,9 @@ fn selector(value: Word) -> Result<u8> {
     u8::try_from(value).map_err(|_| InstrStop::InvalidFEOpcode)
 }
 
-#[instruction(EvmTypes = BaseEvmTypes)]
-fn txparam(_cx: _, [param]: [Word]) -> Result<out> {
-    let frame = active()?;
+#[instruction(EvmTypes = EthEvmTypes)]
+fn txparam(cx: _, [param]: [Word]) -> Result<out> {
+    let frame = active(cx.state.host())?;
     let tx = &frame.tx;
     *out = match selector(*param)? {
         0 => Word::from(6),
@@ -65,7 +253,9 @@ fn txparam(_cx: _, [param]: [Word]) -> Result<out> {
         9 => Word::from(tx.frames.len()),
         10 => Word::from(tx.frameIndex),
         11 => Word::from(tx.signatures.len()),
-        12 => Word::from(tx.stateGasLeft),
+        12 => Word::from(
+            execute::state_gas_left(cx.state.host(), &frame).map_err(|e| cx.state.fail(e))?,
+        ),
         13 => Word::from(frame.legacy_nonce),
         14 => Word::from(frame.nonce_keys.len()),
         15 => {
@@ -81,9 +271,9 @@ fn txparam(_cx: _, [param]: [Word]) -> Result<out> {
     };
 }
 
-#[instruction(EvmTypes = BaseEvmTypes)]
-fn frameparam(_cx: _, [index, param]: [Word]) -> Result<out> {
-    let frame = active()?;
+#[instruction(EvmTypes = EthEvmTypes)]
+fn frameparam(cx: _, [index, param]: [Word]) -> Result<out> {
+    let frame = active(cx.state.host())?;
     let info = entry(&frame.tx.frames, *index)?;
     let previous = *index < Word::from(frame.tx.frameIndex);
     *out = match selector(*param)? {
@@ -103,9 +293,9 @@ fn frameparam(_cx: _, [index, param]: [Word]) -> Result<out> {
     };
 }
 
-#[instruction(EvmTypes = BaseEvmTypes)]
-fn sigparam(_cx: _, [index, param]: [Word]) -> Result<out> {
-    let frame = active()?;
+#[instruction(EvmTypes = EthEvmTypes)]
+fn sigparam(cx: _, [index, param]: [Word]) -> Result<out> {
+    let frame = active(cx.state.host())?;
     let sig = entry(&frame.tx.signatures, *index)?;
     *out = match selector(*param)? {
         0 if sig.scheme != 0 => sig.signer.into_word().into(),
@@ -116,9 +306,9 @@ fn sigparam(_cx: _, [index, param]: [Word]) -> Result<out> {
     };
 }
 
-#[instruction(EvmTypes = BaseEvmTypes)]
-fn framedataload(_cx: _, [offset, index]: [Word]) -> Result<out> {
-    let frame = active()?;
+#[instruction(EvmTypes = EthEvmTypes)]
+fn framedataload(cx: _, [offset, index]: [Word]) -> Result<out> {
+    let frame = active(cx.state.host())?;
     let data = &entry(&frame.tx.frames, *index)?.data;
     let mut word = [0; 32];
     if let Some(tail) = data.get(offset.saturating_to::<usize>()..) {
@@ -129,7 +319,7 @@ fn framedataload(_cx: _, [offset, index]: [Word]) -> Result<out> {
 }
 
 fn copy_data(
-    cx: GasInstructionCx<'_, '_, '_, BaseEvmTypes>,
+    cx: GasInstructionCx<'_, '_, '_, EthEvmTypes>,
     dest: Word,
     offset: Word,
     len: Word,
@@ -150,15 +340,15 @@ fn copy_data(
     Ok(())
 }
 
-#[instruction(EvmTypes = BaseEvmTypes, dynamic_gas)]
+#[instruction(EvmTypes = EthEvmTypes, dynamic_gas)]
 fn framedatacopy(cx: _, [dest, offset, len, index]: [Word]) -> Result {
-    let frame = active()?;
+    let frame = active(cx.state.host())?;
     copy_data(cx, *dest, *offset, *len, &entry(&frame.tx.frames, *index)?.data, false)
 }
 
-#[instruction(EvmTypes = BaseEvmTypes, dynamic_gas)]
+#[instruction(EvmTypes = EthEvmTypes, dynamic_gas)]
 fn sigdatacopy(cx: _, [dest, offset, len, index]: [Word]) -> Result {
-    let frame = active()?;
+    let frame = active(cx.state.host())?;
     let sig = entry(&frame.tx.signatures, *index)?;
     if sig.scheme != 0 {
         return Err(InstrStop::InvalidFEOpcode);
@@ -174,9 +364,9 @@ fn assert_trace(tx: &Vm::FrameTx) -> Result<&Vm::FrameTxTrace> {
     Ok(&tx.trace)
 }
 
-#[instruction(EvmTypes = BaseEvmTypes)]
-fn txtrace(_cx: _, [param, index]: [Word]) -> Result<out> {
-    let frame = active()?;
+#[instruction(EvmTypes = EthEvmTypes)]
+fn txtrace(cx: _, [param, index]: [Word]) -> Result<out> {
+    let frame = active(cx.state.host())?;
     let trace = assert_trace(&frame.tx)?;
     let i = *index;
     let param = selector(*param)?;
@@ -202,7 +392,10 @@ fn txtrace(_cx: _, [param, index]: [Word]) -> Result<out> {
         18 => entry(&trace.events, i)?.emitter.into_word().into(),
         19 => Word::from(entry(&trace.events, i)?.topics.len()),
         20..=23 => {
-            let topic: &B256 = entry(&trace.events, i)?.topics.get(usize::from(param - 20)).ok_or(InstrStop::InvalidFEOpcode)?;
+            let topic: &B256 = entry(&trace.events, i)?
+                .topics
+                .get(usize::from(param - 20))
+                .ok_or(InstrStop::InvalidFEOpcode)?;
             (*topic).into()
         }
         24 => Word::from(entry(&trace.events, i)?.data.len()),
@@ -212,16 +405,16 @@ fn txtrace(_cx: _, [param, index]: [Word]) -> Result<out> {
     };
 }
 
-#[instruction(EvmTypes = BaseEvmTypes, dynamic_gas)]
+#[instruction(EvmTypes = EthEvmTypes, dynamic_gas)]
 fn eventdatacopy(cx: _, [index, dest, offset, len]: [Word]) -> Result {
-    let frame = active()?;
+    let frame = active(cx.state.host())?;
     let trace = assert_trace(&frame.tx)?;
     copy_data(cx, *dest, *offset, *len, &entry(&trace.events, *index)?.data, true)
 }
 
-#[instruction(EvmTypes = BaseEvmTypes, dynamic_gas)]
+#[instruction(EvmTypes = EthEvmTypes, dynamic_gas)]
 fn approve(cx: _, [offset, len, scope]: [Word]) -> Result {
-    let frame = active()?;
+    let frame = active(cx.state.host())?;
     let info = entry(&frame.tx.frames, Word::from(frame.tx.frameIndex))?;
     if info.mode >= 3 {
         return Err(InstrStop::InvalidFEOpcode);
@@ -239,33 +432,43 @@ fn approve(cx: _, [offset, len, scope]: [Word]) -> Result {
         cx.state.resize_memory(cx.gas, offset, len)?;
         offset as u32..(offset + len) as u32
     };
+    execute::grant(cx.state.host(), &frame, info.target, scope).map_err(|e| cx.state.fail(e))??;
     cx.state.set_output(output);
     Err(InstrStop::Return)
 }
 
-struct FrameConfig<const SPEC: u32>;
+struct FrameConfig<const SPEC: u32, const ADOPTION: bool>;
 
-impl<const SPEC: u32> EvmConfig<BaseEvmTypes> for FrameConfig<SPEC> {
+impl<const SPEC: u32, const ADOPTION: bool> EvmConfig<EthEvmTypes> for FrameConfig<SPEC, ADOPTION> {
     const BASE_SPEC_ID: SpecId = SpecId::try_from_u32(SPEC).expect("valid base spec");
-    const OPCODE_CONFIG: &'static OpcodeConfig<BaseEvmTypes> = &{
+    const OPCODE_CONFIG: &'static OpcodeConfig<EthEvmTypes> = &{
         let mut table = edgecov::with_instrumentation(OpcodeConfig::base::<Self>());
-        table.set_instruction::<approve>(0xaa, 0);
-        table.set_instruction::<txparam>(0xb0, 2);
-        table.set_instruction::<framedataload>(0xb1, 3);
-        table.set_instruction::<framedatacopy>(0xb2, 3);
-        table.set_instruction::<frameparam>(0xb3, 2);
-        table.set_instruction::<sigparam>(0xb4, 2);
-        table.set_instruction::<sigdatacopy>(0xb5, 3);
-        table.set_instruction::<txtrace>(0xb6, 100);
-        table.set_instruction::<eventdatacopy>(0xb7, 3);
+        if ADOPTION {
+            table.set_instruction::<adoption::setcodefrom>(0xa7, 0);
+            table.set_instruction::<adoption::create<false>>(0xf0, table.static_gas(0xf0));
+            table.set_instruction::<adoption::create<true>>(0xf5, table.static_gas(0xf5));
+            table.set_instruction::<adoption::return_code>(0xf3, table.static_gas(0xf3));
+        }
+        if SPEC < SpecId::AMSTERDAM as u32 {
+            table.set_instruction::<approve>(0xaa, 0);
+            table.set_instruction::<txparam>(0xb0, 2);
+            table.set_instruction::<framedataload>(0xb1, 3);
+            table.set_instruction::<framedatacopy>(0xb2, 3);
+            table.set_instruction::<frameparam>(0xb3, 2);
+            table.set_instruction::<sigparam>(0xb4, 2);
+            table.set_instruction::<sigdatacopy>(0xb5, 3);
+            table.set_instruction::<txtrace>(0xb6, 100);
+            table.set_instruction::<eventdatacopy>(0xb7, 3);
+        }
         table
     };
 }
 
-pub(crate) fn execution_config(spec: SpecId, version: Version) -> ExecutionConfig<BaseEvmTypes> {
-    if spec < SpecId::AMSTERDAM {
-        evm2::spec_to_generic!(spec, |SPEC| ExecutionConfig::for_config::<FrameConfig<SPEC>>().with_version(version))
-    } else {
-        edgecov::execution_config(spec, version)
-    }
+pub(crate) fn execution_config<const ADOPTION: bool>(
+    spec: SpecId,
+    version: Version,
+) -> ExecutionConfig<EthEvmTypes> {
+    evm2::spec_to_generic!(spec, |SPEC| ExecutionConfig::for_config::<FrameConfig<SPEC, ADOPTION>>(
+    )
+    .with_version(version))
 }

@@ -39,7 +39,7 @@ use crate::output_selection::{ContractOutputSelection, OutputSelection};
 use foundry_compilers_core::{
     error::SolcError,
     utils::{
-        AMSTERDAM_SOLC, BERLIN_SOLC, BYZANTIUM_SOLC, CANCUN_SOLC, CONSTANTINOPLE_SOLC,
+        AMSTERDAM_SOLC, BERLIN_SOLC, BYZANTIUM_SOLC, CANCUN_SOLC, CONSTANTINOPLE_SOLC, FUTURE_SOLC,
         ISTANBUL_SOLC, LONDON_SOLC, OSAKA_SOLC, PARIS_SOLC, PETERSBURG_SOLC, PRAGUE_SOLC,
         SHANGHAI_SOLC, strip_prefix_owned,
     },
@@ -991,6 +991,10 @@ pub enum EvmVersion {
     Prague,
     Osaka,
     Amsterdam,
+    /// Solidity's experimental `@future` compiler target: every feature scheduled or considered
+    /// for a future fork. This is not a concrete runtime fork. It requires `settings.experimental`
+    /// and a compiler that exposes it (0.8.35+); it is never a default.
+    Future,
 }
 
 impl EvmVersion {
@@ -1033,6 +1037,10 @@ impl EvmVersion {
             // For all other cases, cap at the at-the-time highest possible fork.
             if *version >= AMSTERDAM_SOLC {
                 self
+            } else if *version >= FUTURE_SOLC {
+                // `@future` was introduced one release before Amsterdam. Preserve it for 0.8.35,
+                // while still capping the not-yet-supported concrete Amsterdam target at Osaka.
+                if self == Self::Amsterdam { Self::Osaka } else { self }
             } else if *version >= OSAKA_SOLC {
                 self.min(Self::Osaka)
             } else if self >= Self::Prague && *version >= PRAGUE_SOLC {
@@ -1079,6 +1087,7 @@ impl EvmVersion {
             Self::Prague => "prague",
             Self::Osaka => "osaka",
             Self::Amsterdam => "amsterdam",
+            Self::Future => "@future",
         }
     }
 
@@ -1150,6 +1159,7 @@ impl FromStr for EvmVersion {
             "prague" => Ok(Self::Prague),
             "osaka" => Ok(Self::Osaka),
             "amsterdam" => Ok(Self::Amsterdam),
+            "@future" => Ok(Self::Future),
             s => Err(format!("Unknown evm version: {s}")),
         }
     }
@@ -2263,6 +2273,11 @@ mod tests {
             ("0.8.29", EvmVersion::Amsterdam, Some(EvmVersion::Osaka)),
             ("0.8.35", EvmVersion::Amsterdam, Some(EvmVersion::Osaka)),
             ("0.8.36", EvmVersion::Amsterdam, Some(EvmVersion::Amsterdam)),
+            // `@future` was introduced in 0.8.35, before Amsterdam in 0.8.36.
+            ("0.8.34", EvmVersion::Future, Some(EvmVersion::Osaka)),
+            ("0.8.35", EvmVersion::Future, Some(EvmVersion::Future)),
+            ("0.8.36", EvmVersion::Future, Some(EvmVersion::Future)),
+            ("0.8.37", EvmVersion::Future, Some(EvmVersion::Future)),
         ] {
             let version = Version::from_str(solc_version).unwrap();
             assert_eq!(
@@ -2271,6 +2286,30 @@ mod tests {
                 "({version}, {evm_version:?})"
             )
         }
+    }
+
+    #[test]
+    fn can_parse_and_serialize_future_evm_version() {
+        assert_eq!("@future".parse(), Ok(EvmVersion::Future));
+        assert!("future".parse::<EvmVersion>().is_err());
+        assert_eq!(EvmVersion::Future.to_string(), "@future");
+
+        let settings = Settings {
+            evm_version: Some(EvmVersion::Future),
+            experimental: Some(true),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["evmVersion"], "@future");
+        assert_eq!(value["experimental"], true);
+
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "evmVersion": "@future",
+            "experimental": true,
+        }))
+        .unwrap();
+        assert_eq!(settings.evm_version, Some(EvmVersion::Future));
+        assert_eq!(settings.experimental, Some(true));
     }
 
     #[test]

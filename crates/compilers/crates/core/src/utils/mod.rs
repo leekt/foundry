@@ -69,6 +69,10 @@ pub const PRAGUE_SOLC: Version = Version::new(0, 8, 27);
 /// <https://soliditylang.org/blog/2025/03/12/solidity-0.8.29-release-announcement>
 pub const OSAKA_SOLC: Version = Version::new(0, 8, 29);
 
+/// Experimental `@future` EVM version support
+/// <https://soliditylang.org/blog/2026/04/29/solidity-0.8.35-release-announcement/>
+pub const FUTURE_SOLC: Version = Version::new(0, 8, 35);
+
 /// Amsterdam support
 /// <https://github.com/ethereum/solidity/releases/tag/v0.8.36>
 pub const AMSTERDAM_SOLC: Version = Version::new(0, 8, 36);

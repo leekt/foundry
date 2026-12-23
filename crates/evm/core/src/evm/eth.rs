@@ -116,7 +116,7 @@ impl FoundryEvmFactory for EthEvmFactory {
         version: Version,
         block: &evm2::env::BlockEnv<EthEvmTypes>,
     ) -> ExecutionConfig<EthEvmTypes> {
-        if block.ext.eip8298 && spec >= SpecId::PRAGUE && !self.celo {
+        if (block.ext.eip8298 || block.ext.eip7851) && spec >= SpecId::PRAGUE && !self.celo {
             frame_tx::execution_config::<true>(spec, version)
         } else {
             self.execution_config(spec, version)

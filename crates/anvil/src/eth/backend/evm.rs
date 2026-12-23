@@ -625,6 +625,7 @@ pub fn build_evm<'a, N: AnvilEvmNetwork>(
         foundry_evm_core::frame_tx::EthereumOptions {
             eip8151: env.cfg_env.enable_eip8151,
             eip8298: env.cfg_env.enable_eip8298,
+            eip7851: false,
         },
     );
     let net_env = foundry_evm_core::evm::EvmEnv::new(spec, version, block);

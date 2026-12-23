@@ -10,6 +10,13 @@ const STATUS_FAILED: u8 = 0;
 fn test_evm(
     accounts: impl IntoIterator<Item = (Address, U256, u64, Bytecode)>,
 ) -> Evm<'static, EthEvmTypes> {
+    test_evm_with(EthereumOptions { eip8298: true, ..Default::default() }, accounts)
+}
+
+fn test_evm_with(
+    ext: EthereumOptions,
+    accounts: impl IntoIterator<Item = (Address, U256, u64, Bytecode)>,
+) -> Evm<'static, EthEvmTypes> {
     let mut db = InMemoryDB::default();
     for (address, balance, nonce, code) in accounts {
         db.insert_account_info(
@@ -18,11 +25,8 @@ fn test_evm(
         );
     }
     let spec = SpecId::OSAKA;
-    let block = evm2::env::BlockEnvExt {
-        gas_limit: U256::from(30_000_000),
-        ext: EthereumOptions { eip8298: true, ..Default::default() },
-        ..Default::default()
-    };
+    let block =
+        evm2::env::BlockEnvExt { gas_limit: U256::from(30_000_000), ext, ..Default::default() };
     Evm::new_with_execution_config_and_ext(
         execution_config::<true>(spec, Version::new(spec)),
         spec,
@@ -524,7 +528,8 @@ fn later_frames_execute_code_adopted_by_a_successful_frame() {
     let adopter = Address::repeat_byte(0x22);
     let template = Address::repeat_byte(0x33);
     let reverter = Address::repeat_byte(0x44);
-    // Increment slot zero before adopting the template. The second call should execute the adopted STOP.
+    // Increment slot zero before adopting the template. The second call should execute the adopted
+    // STOP.
     let mut code = vec![0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0x73];
     code.extend_from_slice(template.as_slice());
     code.extend_from_slice(&[0xa7, 0x50, 0x00]);
@@ -543,9 +548,208 @@ fn later_frames_execute_code_adopted_by_a_successful_frame() {
     ]);
     let outcome = execute(&mut evm, &tx);
     assert_eq!(frame_statuses(&outcome), [1, 1, 1, 0]);
-    assert_eq!(
-        evm.state_mut().storage_slot_untracked(&adopter, &U256::ZERO).unwrap(),
-        U256::ONE
-    );
+    assert_eq!(evm.state_mut().storage_slot_untracked(&adopter, &U256::ZERO).unwrap(), U256::ONE);
     assert_eq!(evm.state_mut().code_untracked(&adopter).unwrap(), template_code);
+}
+
+#[test]
+fn claims_match_by_verifier_and_resolved_bytes() {
+    let sig_hash = B256::repeat_byte(0x5a);
+    let claim = |key: u8, msg: B256| {
+        let mut data = vec![32, 32];
+        data.extend_from_slice(&[key; 32]);
+        data.extend_from_slice(msg.as_slice());
+        data
+    };
+    let verifier = Address::with_last_byte(0xa1);
+    let mut proof_frame = claim(1, B256::ZERO);
+    proof_frame.extend_from_slice(&[9; 65]);
+    let frame = |mode, target, data: Vec<u8>| Vm::FrameTxFrame {
+        mode,
+        flags: 0,
+        target,
+        gasLimit: 0,
+        stateGasLimit: 0,
+        value: U256::ZERO,
+        data: data.into(),
+        status: 0,
+        executionGasUsed: 0,
+        stateGasUsed: 0,
+    };
+    let tx = Vm::FrameTx {
+        sender: Address::ZERO,
+        nonce: 0,
+        stateGasLeft: 0,
+        sigHash: sig_hash,
+        maxPriorityFeePerGas: U256::ZERO,
+        maxFee: U256::ZERO,
+        gasPrice: U256::ZERO,
+        blobCount: 0,
+        frameIndex: 1,
+        frames: vec![
+            frame(MODE_PROOF, verifier, proof_frame),
+            frame(1, verifier, claim(2, B256::ZERO)),
+        ],
+        signatures: vec![],
+        trace: Vm::FrameTxTrace {
+            balanceDiffs: vec![],
+            storageDiffs: vec![],
+            codeDiffs: vec![],
+            nonceDiffs: vec![],
+            events: vec![],
+            gasPreCharge: U256::ZERO,
+            gasPayer: Address::ZERO,
+        },
+        approvableScopes: 0,
+    };
+    let word = |address: Address| address.into_word().into();
+
+    // A zero message and the signature hash name the same claim.
+    assert!(has_claim(&tx, word(verifier), &claim(1, B256::ZERO)));
+    assert!(has_claim(&tx, word(verifier), &claim(1, sig_hash)));
+    assert!(!has_claim(&tx, word(verifier), &claim(1, B256::repeat_byte(1))));
+    // Other verifiers, dirty upper bytes, and frames that are not proof frames match nothing.
+    assert!(!has_claim(&tx, word(Address::with_last_byte(0xa2)), &claim(1, B256::ZERO)));
+    assert!(!has_claim(&tx, word(verifier) | (Word::from(1) << 200), &claim(1, B256::ZERO)));
+    assert!(!has_claim(&tx, word(verifier), &claim(2, B256::ZERO)));
+    // The slice is the claim exactly, with a key that is not zero.
+    assert!(!has_claim(&tx, word(verifier), &[claim(1, B256::ZERO), vec![0]].concat()));
+    assert!(!has_claim(&tx, word(verifier), &claim(0, B256::ZERO)));
+    assert!(!has_claim(&tx, word(verifier), &[]));
+}
+
+fn self_delegation_evm(
+    accounts: impl IntoIterator<Item = (Address, U256, u64, Bytecode)>,
+) -> Evm<'static, EthEvmTypes> {
+    test_evm_with(EthereumOptions { eip7851: true, ..Default::default() }, accounts)
+}
+
+/// `SETSELFDELEGATE(delegate)`
+fn redelegate(delegate: Address) -> Vec<u8> {
+    let mut code = vec![0x73];
+    code.extend_from_slice(delegate.as_slice());
+    code.push(0xa7);
+    code
+}
+
+/// `SSTORE(0, SLOAD(0) + 1)`
+const COUNT: [u8; 7] = [0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55];
+
+#[test]
+fn self_delegation_is_written_when_the_frame_succeeds() {
+    let sender = Address::repeat_byte(0x11);
+    let [replaced, reverted, regular, zero] = [0x21, 0x22, 0x23, 0x24].map(Address::repeat_byte);
+    let [old, new, plain, to_zero, caller, reverting, outer] =
+        [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37].map(Address::repeat_byte);
+    let raw = |code: Vec<u8>| Bytecode::new_raw(code.into());
+    // Counts, then redelegates. The byte after the instruction must not run.
+    let mut old_code = [COUNT.to_vec(), redelegate(new)].concat();
+    old_code.push(0xfe);
+    let call = |to: Address| {
+        let mut code = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73];
+        code.extend_from_slice(to.as_slice());
+        code.extend_from_slice(&[0x62, 0x01, 0, 0, 0xf1, 0x50]);
+        code
+    };
+    let delegated = Bytecode::new_eip7702;
+    let mut evm = self_delegation_evm([
+        (sender, U256::MAX, 0, approver_code(flags::APPROVE_EXECUTION_PAYMENT, false)),
+        (replaced, U256::ZERO, 0, delegated(old)),
+        (reverted, U256::ZERO, 0, delegated(plain)),
+        (zero, U256::ZERO, 0, delegated(to_zero)),
+        (regular, U256::ZERO, 0, raw(redelegate(new))),
+        (old, U256::ZERO, 0, raw(old_code)),
+        (new, U256::ZERO, 0, raw(vec![0x60, 9, 0x5f, 0x55])),
+        (plain, U256::ZERO, 0, raw(redelegate(new))),
+        (to_zero, U256::ZERO, 0, raw(redelegate(Address::ZERO))),
+        (caller, U256::ZERO, 0, raw([call(replaced), call(replaced)].concat())),
+        // The redelegation succeeds and the call around it reverts.
+        (reverting, U256::ZERO, 0, raw([call(reverted), vec![0x5f, 0x5f, 0xfd]].concat())),
+        (outer, U256::ZERO, 0, raw(call(reverting))),
+    ]);
+    let slot = |evm: &mut Evm<'_, EthEvmTypes>, address| {
+        evm.state_mut().storage_slot_untracked(&address, &U256::ZERO).unwrap()
+    };
+    let frames = |targets: &[Address]| {
+        let mut frames = vec![empty_approval_frame(sender, flags::APPROVE_EXECUTION_PAYMENT)];
+        frames.extend(targets.iter().map(|target| empty_approval_frame(*target, 0)));
+        frames
+    };
+    let chain_id = evm.version().chain_id;
+
+    // The old delegate runs for the rest of the frame.
+    let outcome = execute(&mut evm, &approval_tx(sender, 0, chain_id, frames(&[caller])));
+    assert_eq!(frame_statuses(&outcome), [1, 1]);
+    assert_eq!(slot(&mut evm, replaced), U256::from(2));
+    assert_eq!(evm.state_mut().code_untracked(&replaced).unwrap(), delegated(new));
+
+    let outcome = execute(
+        &mut evm,
+        &approval_tx(sender, 1, chain_id, frames(&[replaced, outer, regular, zero])),
+    );
+    // A regular contract and a zero delegate halt.
+    assert_eq!(frame_statuses(&outcome), [1, 1, 1, 0, 0]);
+    assert_eq!(slot(&mut evm, replaced), U256::from(9));
+    assert_eq!(evm.state_mut().code_untracked(&reverted).unwrap(), delegated(plain));
+    assert_eq!(evm.state_mut().code_untracked(&zero).unwrap(), delegated(to_zero));
+
+    // Without the call that reverts, the same account does change.
+    let outcome = execute(&mut evm, &approval_tx(sender, 2, chain_id, frames(&[reverted])));
+    assert_eq!(frame_statuses(&outcome), [1, 1]);
+    assert_eq!(evm.state_mut().code_untracked(&reverted).unwrap(), delegated(new));
+}
+
+#[test]
+fn later_frames_follow_a_new_self_delegation() {
+    let sender = Address::repeat_byte(0x11);
+    let [account, old, new] = [0x21, 0x31, 0x32].map(Address::repeat_byte);
+    let mut evm = self_delegation_evm([
+        (sender, U256::MAX, 0, approver_code(flags::APPROVE_EXECUTION_PAYMENT, false)),
+        (account, U256::ZERO, 0, Bytecode::new_eip7702(old)),
+        (old, U256::ZERO, 0, Bytecode::new_raw(redelegate(new).into())),
+        (new, U256::ZERO, 0, Bytecode::new_raw(COUNT.to_vec().into())),
+    ]);
+    let tx = approval_tx(sender, 0, evm.version().chain_id, vec![
+        empty_approval_frame(sender, flags::APPROVE_EXECUTION_PAYMENT),
+        empty_approval_frame(account, 0),
+        empty_approval_frame(account, 0),
+    ]);
+    let outcome = execute(&mut evm, &tx);
+    assert_eq!(frame_statuses(&outcome), [1, 1, 1]);
+    assert_eq!(evm.state_mut().storage_slot_untracked(&account, &U256::ZERO).unwrap(), U256::ONE);
+    // The cold delegate, the push, the access and the write.
+    assert_eq!(outcome.receipts[1].execution_gas_used, 2600 + 3 + 100 + 9000);
+}
+
+#[test]
+fn initcode_deposits_a_self_delegation_that_works_at_once() {
+    let sender = Address::repeat_byte(0x11);
+    let [factory, implementation] = [0x21, 0x31].map(Address::repeat_byte);
+    let init = redelegate(implementation);
+    // Copies the initcode from its own code, creates the account, calls it, stores its code size.
+    let mut code = vec![0x60, 22, 0x60, 0, 0x5f, 0x39, 0x5f, 0x60, 22, 0x5f, 0x5f, 0xf5];
+    code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x85, 0x62, 0x01, 0, 0, 0xf1, 0x50]);
+    code.extend_from_slice(&[0x3b, 0x5f, 0x55, 0x00]);
+    code[3] = code.len() as u8;
+    code.extend_from_slice(&init);
+    let mut evm = self_delegation_evm([
+        (sender, U256::MAX, 0, approver_code(flags::APPROVE_EXECUTION_PAYMENT, false)),
+        (factory, U256::ZERO, 0, Bytecode::new_raw(code.into())),
+        (implementation, U256::ZERO, 0, Bytecode::new_raw(COUNT.to_vec().into())),
+    ]);
+    let mut frame = empty_approval_frame(factory, 0);
+    frame.gas_limit = 200_000;
+    let tx = approval_tx(sender, 0, evm.version().chain_id, vec![
+        empty_approval_frame(sender, flags::APPROVE_EXECUTION_PAYMENT),
+        frame,
+    ]);
+    assert_eq!(frame_statuses(&execute(&mut evm, &tx)), [1, 1]);
+    let account = factory.create2_from_code(B256::ZERO, &init);
+    let mut slot = |address| evm.state_mut().storage_slot_untracked(&address, &U256::ZERO).unwrap();
+    assert_eq!(slot(factory), U256::from(23));
+    assert_eq!(slot(account), U256::ONE);
+    assert_eq!(
+        evm.state_mut().code_untracked(&account).unwrap(),
+        Bytecode::new_eip7702(implementation)
+    );
 }

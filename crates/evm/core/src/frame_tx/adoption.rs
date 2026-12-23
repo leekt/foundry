@@ -1,4 +1,4 @@
-//! EIP-8298 deferred adoption of existing runtime code.
+//! Deferred code changes: EIP-8298 `SETCODEFROM` and EIP-7851 `SETSELFDELEGATE`, which share 0xA7.
 
 use super::{EthEvmTypes, EthTx};
 use alloy_primitives::{
@@ -10,8 +10,9 @@ use evm2::{
     bytecode::Bytecode,
     evm::AccountExtension,
     handler::{GasSettlement, TxHandlerHooks},
-    interpreter::{Host, InstrStop, Word, instructions::create_with},
+    interpreter::{Gas, Host, InstrStop, InterpreterState, Word, instructions::create_with},
     registry::HandlerResult,
+    version::GasId,
 };
 use evm2_macros::instruction;
 
@@ -61,6 +62,31 @@ pub(super) fn finish(host: &mut Evm<'_, EthEvmTypes>) -> core::result::Result<()
     Ok(())
 }
 
+/// Records `code` for `address`, to be installed when its creation or the top-level frame ends.
+fn record(
+    host: &mut Evm<'_, EthEvmTypes>,
+    address: Address,
+    hash: B256,
+    code: Bytecode,
+) -> core::result::Result<(), DatabaseError> {
+    let original = host
+        .state_mut()
+        .account(&address)?
+        .get()
+        .map(|info| info.extension.clone())
+        .unwrap_or_default();
+    host.ext_mut()
+        .pending_codes
+        .entry(address)
+        .or_insert_with(|| PendingCode { original, codes: Default::default() })
+        .codes
+        .insert(hash, code);
+    host.state_mut()
+        .account(&address)?
+        .set_extension(AccountExtension::copy_from_slice(hash.as_slice()));
+    Ok(())
+}
+
 pub(super) struct EthereumHooks;
 impl TxHandlerHooks<EthEvmTypes> for EthereumHooks {
     fn before_execution(
@@ -98,9 +124,60 @@ const SYSTEM_CONTRACTS: [Address; 4] = [
     address!("0000BBdDc7CE488642fb579F8B00f3a590007251"),
 ];
 
+/// EIP-7851 `SETSELFDELEGATE`: records a delegation of the executing account and ends the call
+/// frame.
+///
+/// Two deviations. The indicator is stored as `0xef0100`, because evm2 cannot decode `0xef0101`;
+/// both execute alike, but the ECDSA key of an EOA stays enabled. And the deposit of the 23 bytes
+/// of a new account is charged when its first indicator is recorded, not when the creation
+/// completes.
+fn set_self_delegate(
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, EthEvmTypes>,
+    delegate: Address,
+) -> InstrStop {
+    let mut run = || -> core::result::Result<(), InstrStop> {
+        gas.spend(100)?;
+        if state.is_static() {
+            return Err(InstrStop::StateChangeDuringStaticCall);
+        }
+        let address = state.message().destination;
+        let raw = state
+            .host()
+            .state_mut()
+            .account(&address)
+            .and_then(|mut a| a.load_code())
+            .map_err(|e| state.fail(e))?;
+        // Only an account that is being created executes without code.
+        let creating = raw.is_empty();
+        if !creating && raw.eip7702_address().is_none() || delegate.is_zero() {
+            return Err(InstrStop::OpcodeNotFound);
+        }
+        let code = Bytecode::new_eip7702(delegate);
+        let hash = code.hash_slow();
+        let pending = selected(state.host(), address).map_err(|e| state.fail(e))?;
+        if creating {
+            if pending.is_none() {
+                let byte = u64::from(state.gas_params().get(GasId::CodeDepositCost));
+                gas.spend(byte * code.original_byte_slice().len() as u64)?;
+            }
+        } else if pending.map_or_else(|| raw.hash_slow(), |(hash, _)| hash) != hash {
+            gas.spend(9000)?;
+        }
+        record(state.host(), address, hash, code).map_err(|e| state.fail(e))?;
+        state.set_output(0..0);
+        Ok(())
+    };
+    run().err().unwrap_or(InstrStop::Return)
+}
+
 #[instruction(EvmTypes = EthEvmTypes, dynamic_gas)]
 pub(super) fn setcodefrom(cx: _, [source]: [Word]) -> Result<out> {
-    if !cx.state.host().block().ext.eip8298 {
+    let options = cx.state.host().block().ext;
+    if options.eip7851 {
+        return Err(set_self_delegate(cx.gas, cx.state, Address::from_word((*source).into())));
+    }
+    if !options.eip8298 {
         return Err(InstrStop::OpcodeNotFound);
     }
     if cx.state.is_static() {
@@ -162,28 +239,7 @@ pub(super) fn setcodefrom(cx: _, [source]: [Word]) -> Result<out> {
         if pending.map_or_else(|| raw.hash_slow(), |(hash, _)| hash) != loaded.code_hash {
             cx.gas.spend(9000)?;
         }
-        let original = cx
-            .state
-            .host()
-            .state_mut()
-            .account(&address)
-            .map(|a| a.get().map(|info| info.extension.clone()).unwrap_or_default())
-            .map_err(|e| cx.state.fail(e))?;
-        cx.state
-            .host()
-            .ext_mut()
-            .pending_codes
-            .entry(address)
-            .or_insert_with(|| PendingCode { original, codes: Default::default() })
-            .codes
-            .insert(loaded.code_hash, loaded.code);
-        cx.state
-            .host()
-            .state_mut()
-            .account(&address)
-            .map(|mut a| {
-                a.set_extension(AccountExtension::copy_from_slice(loaded.code_hash.as_slice()))
-            })
+        record(cx.state.host(), address, loaded.code_hash, loaded.code)
             .map_err(|e| cx.state.fail(e))?;
         *out = Word::ONE;
     }
@@ -198,7 +254,8 @@ pub(super) fn create<const CREATE2: bool>(cx: _) -> Result {
         CREATE2,
         |_, _, _| Ok(()),
         |_, state, message, result| {
-            if result.is_success() && state.host().block().ext.eip8298 {
+            let options = state.host().block().ext;
+            if result.is_success() && (options.eip8298 || options.eip7851) {
                 install(state.host(), message.destination).map_err(|e| state.fail(e))?;
             }
             Ok(())

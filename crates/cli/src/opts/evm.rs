@@ -341,6 +341,13 @@ pub struct EnvArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub enable_eip8298: bool,
+
+    /// Enable experimental EIP-7851 `SETSELFDELEGATE` (opcode `0xA7`), in place of EIP-8298.
+    ///
+    /// Requires the canonical Ethereum execution profile. Anvil does not support it.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub enable_eip7851: bool,
 }
 
 /// We have to serialize chain IDs and not names because when extracting an EVM `Env`, it expects

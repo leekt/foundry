@@ -53,6 +53,9 @@ pub struct EvmOpts {
     /// Enables experimental EIP-8298 code adoption on Ethereum.
     #[serde(default)]
     pub enable_eip8298: bool,
+    /// Enables experimental EIP-7851 self-delegation on Ethereum, in place of EIP-8298.
+    #[serde(default)]
+    pub enable_eip7851: bool,
 
     /// The EVM environment configuration.
     #[serde(flatten)]
@@ -334,6 +337,7 @@ impl Default for EvmOpts {
         Self {
             enable_eip8151: false,
             enable_eip8298: false,
+            enable_eip7851: false,
             env: Env::default(),
             fork_url: None,
             fork_block_number: None,
@@ -1174,6 +1178,7 @@ impl EvmOpts {
         crate::frame_tx::EthereumOptions {
             eip8151: self.enable_eip8151 && !self.networks.is_celo(),
             eip8298: self.enable_eip8298 && !self.networks.is_celo(),
+            eip7851: self.enable_eip7851 && !self.networks.is_celo(),
         }
     }
 

@@ -1628,6 +1628,9 @@ pub struct Config {
     /// Whether to enable experimental EIP-8298 `SETCODEFROM`.
     pub enable_eip8298: bool,
 
+    /// Whether to enable experimental EIP-7851 `SETSELFDELEGATE`. It takes the opcode of EIP-8298.
+    pub enable_eip7851: bool,
+
     // Legacy alias kept for backwards compatibility. LegacyLabelsProvider and
     // normalize_legacy_labels_in_profile fold it into tracing.labels; read tracing.labels instead.
     /// Legacy location of `tracing.labels`.
@@ -4771,6 +4774,7 @@ impl Default for Config {
             enable_tx_gas_limit: false,
             enable_eip8151: false,
             enable_eip8298: false,
+            enable_eip7851: false,
             memory_limit: 1 << 27, // 2**27 = 128MiB = 134_217_728 bytes
             eth_rpc_url: None,
             eth_rpc_accept_invalid_certs: false,

@@ -45,6 +45,8 @@ pub struct EthereumOptions {
     pub eip8151: bool,
     /// Enable deferred code adoption through SETCODEFROM.
     pub eip8298: bool,
+    /// Enable code-controlled delegation through SETSELFDELEGATE, instead of SETCODEFROM.
+    pub eip7851: bool,
 }
 
 /// Native transaction types accepted by the Ethereum engine.
@@ -293,17 +295,74 @@ fn frameparam(cx: _, [index, param]: [Word]) -> Result<out> {
     };
 }
 
-#[instruction(EvmTypes = EthEvmTypes)]
-fn sigparam(cx: _, [index, param]: [Word]) -> Result<out> {
+/// Mode of a frame that proves a claim (EIP-8141 without a signature list).
+const MODE_PROOF: u8 = 3;
+
+/// `claim_length` of EIP-8141: the length of `k || m || key || msg`, or `None` if it is malformed.
+fn claim_length(data: &[u8]) -> Option<usize> {
+    let (k, m) = (usize::from(*data.first()?), usize::from(*data.get(1)?));
+    if !(32..=64).contains(&k) || !(32..=64).contains(&m) {
+        return None;
+    }
+    let end = 2 + k + m;
+    (data.len() >= end && data[2..2 + k].iter().any(|b| *b != 0)).then_some(end)
+}
+
+/// `resolve_claim` of EIP-8141. The context carries the 32-byte signature hash only, so a zero
+/// 40-byte message stays zero: it matches another zero one, but not a literal 40-byte hash.
+fn resolve_claim(data: &[u8], sig_hash: B256) -> Option<Vec<u8>> {
+    let end = claim_length(data)?;
+    let mut claim = data[..end].to_vec();
+    let msg = &mut claim[2 + usize::from(data[0])..];
+    if msg.len() == 32 && msg.iter().all(|b| *b == 0) {
+        msg.copy_from_slice(sig_hash.as_slice());
+    }
+    Some(claim)
+}
+
+/// Whether a proof frame of `tx` proves the claim in `slice` with `verifier`. The proofs themselves
+/// are the host's to check: every claim of a valid transaction holds.
+fn has_claim(tx: &Vm::FrameTx, verifier: Word, slice: &[u8]) -> bool {
+    if claim_length(slice) != Some(slice.len()) {
+        return false;
+    }
+    let claim = resolve_claim(slice, tx.sigHash);
+    tx.frames.iter().any(|frame| {
+        frame.mode == MODE_PROOF
+            && B256::from(verifier) == frame.target.into_word()
+            && resolve_claim(&frame.data, tx.sigHash) == claim
+    })
+}
+
+/// Opcode 0xb4. `HASCLAIM(verifier, offset, length)` in the current EIP-8141, which has no signature
+/// list. A context that carries signatures follows the earlier draft, where the opcode was
+/// `SIGPARAM(index, param)`; without signatures SIGPARAM could only halt.
+#[instruction(EvmTypes = EthEvmTypes, no_stack_preamble, dynamic_gas)]
+fn hasclaim_or_sigparam(cx: _) -> Result {
     let frame = active(cx.state.host())?;
-    let sig = entry(&frame.tx.signatures, *index)?;
-    *out = match selector(*param)? {
-        0 if sig.scheme != 0 => sig.signer.into_word().into(),
-        1 => Word::from(sig.scheme),
-        2 => sig.msgHash.into(),
-        3 if sig.scheme == 0 => Word::from(sig.signature.len()),
-        _ => return Err(InstrStop::InvalidFEOpcode),
-    };
+    if !frame.tx.signatures.is_empty() {
+        let [index, param] = stack.popn::<2>()?;
+        let sig = entry(&frame.tx.signatures, index)?;
+        return stack.push(match selector(param)? {
+            0 if sig.scheme != 0 => sig.signer.into_word().into(),
+            1 => Word::from(sig.scheme),
+            2 => sig.msgHash.into(),
+            3 if sig.scheme == 0 => Word::from(sig.signature.len()),
+            _ => return Err(InstrStop::InvalidFEOpcode),
+        });
+    }
+    let [verifier, offset, len] = stack.popn::<3>()?;
+    // The table charges 2 of the base cost of 3.
+    cx.gas.spend(1)?;
+    let len = len.saturating_to::<usize>();
+    if !(66..=130).contains(&len) {
+        return stack.push(Word::ZERO);
+    }
+    cx.gas.spend(3 * len.div_ceil(32) as u64)?;
+    let offset = usize::try_from(offset).map_err(|_| InstrStop::MemoryOOG)?;
+    cx.state.resize_memory(cx.gas, offset, len)?;
+    let held = has_claim(&frame.tx, verifier, cx.state.memory().slice(offset, len));
+    stack.push(Word::from(held))
 }
 
 #[instruction(EvmTypes = EthEvmTypes)]
@@ -455,7 +514,7 @@ impl<const SPEC: u32, const ADOPTION: bool> EvmConfig<EthEvmTypes> for FrameConf
             table.set_instruction::<framedataload>(0xb1, 3);
             table.set_instruction::<framedatacopy>(0xb2, 3);
             table.set_instruction::<frameparam>(0xb3, 2);
-            table.set_instruction::<sigparam>(0xb4, 2);
+            table.set_instruction::<hasclaim_or_sigparam>(0xb4, 2);
             table.set_instruction::<sigdatacopy>(0xb5, 3);
             table.set_instruction::<txtrace>(0xb6, 100);
             table.set_instruction::<eventdatacopy>(0xb7, 3);
